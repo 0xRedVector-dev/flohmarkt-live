@@ -529,7 +529,7 @@ function draw() {
     const foot = el(p, 'div', '', 'card-foot');
     btn(foot, 'Kupiłem', () => edit({}, d, i), 'btn-primary btn-sm');
     btn(foot, 'Legit Check', () => deepMenu(d, i), 'deep btn-sm');
-    if (diag.serp) btn(foot, 'eBay', () => market(d, i), 'btn-ghost btn-sm');
+    const eb = el(foot, 'a', 'eBay Sold', 'btn-ghost btn-sm'); eb.href = 'https://www.ebay.de/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw=' + encodeURIComponent(Object.values(a.links || {}).at(-1)?.query || a.ebay_query || a.name); eb.target = '_blank'; eb.rel = 'noopener noreferrer'; eb.onclick = e => e.stopPropagation();
   });
   select(0, false);
 }
@@ -697,6 +697,14 @@ function detail(d, i) {
     star.textContent = z.items[i].starred ? '★ Zapisano' : '☆ Wrócę tu';
   }, 'btn-ghost');
   btn(A, 'Głęboka analiza / Legit Check', () => deepMenu(d, i), 'deep btn-full');
+
+  const qTop = encodeURIComponent(Object.values(a.links || {}).at(-1)?.query || a.ebay_query || a.name);
+  const ql = row(A); ql.style.marginTop = '10px';
+  for (const [lbl, u] of [
+    ['eBay Sold', 'https://www.ebay.de/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw=' + qTop],
+    ['eBay aktywne', 'https://www.ebay.de/sch/i.html?_nkw=' + qTop],
+    ['OLX', 'https://www.olx.pl/oferty/q-' + encodeURIComponent(a.name.replace(/\s+/g, '-')) + '/']
+  ]) { const lk = el(ql, 'a', lbl, 'link-chip'); lk.href = u; lk.target = '_blank'; lk.rel = 'noopener noreferrer'; }
 
   /* Live Profit Calculator */
   const calc = tile(A);
