@@ -525,8 +525,8 @@ label.check-item:has(input:checked)>span{
 
 .seg-mode{
   display:grid;
-  grid-template-columns:1fr 1fr;
-  width:min(100%,260px);
+  grid-template-columns:repeat(3,1fr);
+  width:min(100%,320px);
   padding:3px;
   border-radius:16px;
   background:rgba(12,15,15,.82);
@@ -1133,4 +1133,90 @@ dialog#photo img{
 @media(prefers-reduced-motion:no-preference){
   dialog#sheet[open]{animation:sheetUp .2s cubic-bezier(.22,1,.36,1)}
   @keyframes sheetUp{from{transform:translateY(42px);opacity:.4}}
+}
+
+/* Viewfinder Reticle */
+#reticle{
+  position:absolute;
+  top:42%;
+  left:50%;
+  transform:translate(-50%,-50%);
+  width:min(66vw,250px);
+  height:min(66vw,250px);
+  pointer-events:none;
+  z-index:3;
+  transition:width .24s cubic-bezier(.22,1,.36,1),height .24s cubic-bezier(.22,1,.36,1),opacity .2s ease;
+  opacity:.78;
+}
+
+#scanner.mode-multi #reticle{
+  width:min(88vw,340px);
+  height:min(54vh,300px);
+  opacity:.42;
+}
+
+#scanner.mode-ean #reticle{
+  width:min(82vw,310px);
+  height:112px;
+  opacity:.95;
+}
+
+#scanner.frozen #reticle,
+#scanner.cam-off #reticle{
+  opacity:0;
+}
+
+#reticle .c{
+  position:absolute;
+  width:22px;
+  height:22px;
+  border-color:rgba(245,247,246,.88);
+  border-style:solid;
+  border-width:0;
+  filter:drop-shadow(0 1px 4px rgba(0,0,0,.85));
+}
+#reticle .tl{top:0;left:0;border-top-width:2.5px;border-left-width:2.5px;border-top-left-radius:10px}
+#reticle .tr{top:0;right:0;border-top-width:2.5px;border-right-width:2.5px;border-top-right-radius:10px}
+#reticle .bl{bottom:0;left:0;border-bottom-width:2.5px;border-left-width:2.5px;border-bottom-left-radius:10px}
+#reticle .br{bottom:0;right:0;border-bottom-width:2.5px;border-right-width:2.5px;border-bottom-right-radius:10px}
+
+#reticle .scan-line{
+  display:none;
+  position:absolute;
+  left:14px;
+  right:14px;
+  top:50%;
+  height:1.5px;
+  background:linear-gradient(90deg,transparent,rgba(245,247,246,.92),transparent);
+  box-shadow:0 0 8px rgba(245,247,246,.55);
+}
+
+#scanner.mode-ean #reticle .scan-line{
+  display:block;
+  animation:eanSweep 1.9s ease-in-out infinite;
+}
+
+@keyframes eanSweep{
+  0%,100%{transform:translateY(-30px);opacity:.45}
+  50%{transform:translateY(30px);opacity:1}
+}
+
+.status-pill.busy{
+  border-color:rgba(255,255,255,.32);
+  background:rgba(16,20,20,.88);
+}
+
+.ean-code{
+  font-size:24px;
+  font-weight:300;
+  letter-spacing:.08em;
+  font-variant-numeric:tabular-nums;
+  color:var(--text);
+  margin:4px 0 6px;
+  word-break:break-all;
+}
+
+.risk-pill{
+  margin-top:8px;
+  padding:8px 2px 2px;
 }

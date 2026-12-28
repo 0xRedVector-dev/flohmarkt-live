@@ -3,6 +3,7 @@
 const $ = s => document.querySelector(s);
 const all = s => Array.from(document.querySelectorAll(s));
 const v = $('video'), P = $('#page'), A = $('article'), D = $('#sheet'), F = $('#frame'), C = $('#cards'), S = $('#status');
+const scannerEl = $('#scanner');
 const tabs = all('#dock .dock-btn');
 
 try {
@@ -25,6 +26,7 @@ let cfg = {
 };
 let diag = {}, loaded = false, tab = 0, mode = 'single';
 let hist = [], inv = [], current = null, view = 0, job = null, epoch = 0, timer, rev = 0;
+let serverWarm = false, scanClock = null, scanStart = 0;
 
 const uid = () => crypto.randomUUID();
 const stamp = t => new Date(t * 1000).toLocaleString('pl-PL', {
@@ -47,6 +49,7 @@ const money = n => num(n * factor(cfg.currency)) + ' ' + cfg.currency;
 const roi = (p, b) => b > 0 ? num(100 * p / b) + '%' : '—';
 const net = n => n * (1 - cfg.commission / 100) - cfg.costs;
 const pluralPhotos = n => n === 1 ? '1 zdjęcie w kolejce' : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20)) ? `${n} zdjęcia w kolejce` : `${n} zdjęć w kolejce`;
+const queryFor = a => Object.values(a.links || {}).at(-1)?.query || a.ebay_query || a.name;
 
 function say(t) {
   clearTimeout(timer);
@@ -138,6 +141,7 @@ async function api(path, method = 'GET', data, ctrl = new AbortController(), ms 
     });
     const d = await r.json().catch(() => null);
     if (!r.ok || !d) throw Error(typeof d?.detail === 'string' ? d.detail : 'Błąd serwera · ' + r.status);
+    serverWarm = true;
     return d;
   } catch (e) {
     if (timed) throw Error('Przekroczono czas ' + Math.round(ms / 1000) + ' s');
@@ -148,11 +152,60 @@ async function api(path, method = 'GET', data, ctrl = new AbortController(), ms 
   }
 }
 
+/* Live Elapsed Timer on Status Pill */
+function startScanTimer(prefix) {
+  stopScanTimer();
+  scanStart = performance.now();
+  S.classList.add('busy');
+  const tick = () => {
+    const sec = ((performance.now() - scanStart) / 1000).toFixed(1).replace('.', ',');
+    S.textContent = `${prefix} ${sec} s · anuluj ×`;
+  };
+  tick();
+  scanClock = setInterval(tick, 120);
+}
+
+function stopScanTimer() {
+  if (scanClock) { clearInterval(scanClock); scanClock = null; }
+  S.classList.remove('busy');
+}
+
+/* Cold-start Render Warmup Ping */
+function warmupServer() {
+  if (serverWarm || !navigator.onLine) return;
+  let showed = false;
+  const wakeHint = setTimeout(() => {
+    if (!serverWarm && !job && !tab && mode !== 'ean') {
+      showed = true;
+      S.textContent = 'Budzenie serwera…';
+    }
+  }, 650);
+  fetch('/health', { cache: 'no-store' })
+    .then(r => {
+      if (r.ok) {
+        serverWarm = true;
+        if (showed && !job && !tab && track && mode !== 'ean') {
+          S.textContent = auto ? 'LIVE · przytrzymaj kadr' : 'Dotknij, aby skanować';
+        }
+      }
+    })
+    .catch(() => {})
+    .finally(() => clearTimeout(wakeHint));
+}
+
+function defaultStatus() {
+  if (!track) return 'Kamera wyłączona';
+  if (mode === 'ean') return barcodeDetector ? 'Skieruj na kod kreskowy' : 'Dotknij, aby wpisać EAN';
+  if (auto) return 'LIVE · przytrzymaj kadr';
+  return 'Dotknij, aby skanować';
+}
+
 function abort() {
   epoch++;
   job?.abort();
   job = null;
-  S.textContent = 'Dotknij, aby skanować';
+  stopScanTimer();
+  S.textContent = defaultStatus();
 }
 
 S.onclick = () => { if (job) { pause(); abort(); } };
@@ -196,7 +249,8 @@ function download(blob, name) {
   setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 }
 
-async function compress(source, multi) {
+/* Lighter Phone-side Compression for Faster LTE Upload */
+async function compress(source, multi, highRes = false) {
   let img = source, url;
   try {
     if (source !== v) {
@@ -205,16 +259,124 @@ async function compress(source, multi) {
       await img.decode();
     }
     const rect = source === v ? crop() : [0, 0, img.naturalWidth, img.naturalHeight];
-    const scale = Math.min(1, (multi ? 1280 : 1024) / Math.max(rect[2], rect[3]));
+    const maxDim = highRes ? 1280 : (multi ? 1152 : 896);
+    const quality = highRes ? .82 : (multi ? .75 : .72);
+    const scale = Math.min(1, maxDim / Math.max(rect[2], rect[3]));
     const c = document.createElement('canvas');
     c.width = Math.round(rect[2] * scale);
     c.height = Math.round(rect[3] * scale);
     c.getContext('2d').drawImage(img, ...rect, 0, 0, c.width, c.height);
     return await new Promise((ok, no) =>
-      c.toBlob(b => b ? ok(b) : no(Error('Błąd JPEG')), 'image/jpeg', multi ? .78 : .75)
+      c.toBlob(b => b ? ok(b) : no(Error('Błąd JPEG')), 'image/jpeg', quality)
     );
   } finally {
     if (url) URL.revokeObjectURL(url);
+  }
+}
+
+/* Native BarcodeDetector (EAN / ISBN — 0 AI tokens) */
+let barcodeDetector = null;
+let lastCode = '', lastCodeAt = 0, eanBusy = false;
+
+(async () => {
+  if (!('BarcodeDetector' in window)) return;
+  try {
+    const wanted = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'qr_code'];
+    const supported = window.BarcodeDetector.getSupportedFormats
+      ? await window.BarcodeDetector.getSupportedFormats()
+      : wanted;
+    const formats = wanted.filter(f => supported.includes(f));
+    if (formats.length) barcodeDetector = new window.BarcodeDetector({ formats });
+  } catch {}
+})();
+
+function renderEanCard(code, fmt = 'EAN') {
+  const clean = String(code || '').trim();
+  if (!clean) return;
+  const isIsbn = /^(978|979)\d{10}$/.test(clean);
+  const tag = isIsbn ? 'ISBN-13  |  0 TOKENÓW' : `${String(fmt).toUpperCase().replace('_', '-')}  |  0 TOKENÓW`;
+  const q = encodeURIComponent(clean);
+
+  C.replaceChildren();
+  const p = tile(C, 'selected');
+  el(p, 'span', tag, 'meta');
+  el(p, 'div', clean, 'ean-code');
+  el(p, 'div', isIsbn ? 'Książka / wydawnictwo — sprawdź ceny po ISBN' : 'Kod kreskowy — otwórz od razu sprzedane aukcje', 'scan-note');
+
+  const linksRow = row(p);
+  linksRow.style.marginTop = '10px';
+  const targets = [
+    ['eBay Sold', `https://www.ebay.de/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw=${q}`],
+    ['eBay aktywne', `https://www.ebay.de/sch/i.html?_nkw=${q}`],
+    ['Allegro', `https://allegrolokalnie.pl/oferty/q/${q}`],
+    ['OLX', `https://www.olx.pl/oferty/q-${q}/`],
+    ['Google', `https://www.google.com/search?q=${q}`]
+  ];
+  for (const [lbl, u] of targets) {
+    const lk = el(linksRow, 'a', lbl, 'link-chip');
+    lk.href = u;
+    lk.target = '_blank';
+    lk.rel = 'noopener noreferrer';
+    lk.onclick = e => e.stopPropagation();
+  }
+
+  const foot = el(p, 'div', '', 'card-foot');
+  btn(foot, 'Kupiłem', () => edit({ name: `${isIsbn ? 'ISBN' : 'EAN'} ${clean}`, notes: `Kod: ${clean}` }), 'btn-primary btn-sm');
+  btn(foot, 'Kopiuj', async () => {
+    try { await navigator.clipboard.writeText(clean); say('Skopiowano kod'); }
+    catch { say(clean); }
+  }, 'btn-ghost btn-sm');
+  btn(foot, 'Wpisz inny', openManualEan, 'btn-ghost btn-sm');
+  S.textContent = 'Odczytano kod · ' + clean;
+}
+
+function openManualEan() {
+  pause();
+  sheet('Kod EAN / ISBN');
+  const form = el(A, 'form');
+  const inp = field(form, 'Wpisz kod z opakowania lub książki', lastCode || '', 'text');
+  inp.inputMode = 'numeric';
+  inp.placeholder = 'np. 5026555423120 lub 978832830...';
+  inp.required = true;
+  const go = el(form, 'button', 'Szukaj po kodzie', 'btn-primary btn-full');
+  go.style.marginTop = '12px';
+  form.onsubmit = e => {
+    e.preventDefault();
+    const val = inp.value.trim();
+    if (!val) return;
+    lastCode = val;
+    D.close();
+    renderEanCard(val, 'KOD');
+  };
+  setTimeout(() => inp.focus(), 80);
+}
+
+async function detectBarcodeOnce(fromClick = false) {
+  if (!barcodeDetector) {
+    if (fromClick) openManualEan();
+    return;
+  }
+  if (eanBusy || !ready()) return;
+  eanBusy = true;
+  try {
+    const found = await barcodeDetector.detect(v);
+    const hit = found?.find(x => x.rawValue);
+    if (hit) {
+      const code = hit.rawValue.trim();
+      const tNow = performance.now();
+      if (fromClick || code !== lastCode || tNow - lastCodeAt > 2600) {
+        lastCode = code;
+        lastCodeAt = tNow;
+        navigator.vibrate?.(60);
+        renderEanCard(code, hit.format || 'EAN');
+      }
+    } else if (fromClick) {
+      say('Nie wykryto kodu · przybliż lub wpisz ręcznie');
+    }
+  } catch {
+    if (fromClick) openManualEan();
+  } finally {
+    eanBusy = false;
   }
 }
 
@@ -232,6 +394,7 @@ function stop() {
   v.srcObject?.getTracks().forEach(t => t.stop());
   v.srcObject = null;
   track = null;
+  scannerEl.classList.add('cam-off');
   digital = 1;
   v.style.transform = '';
   $('#torch').hidden = true;
@@ -283,6 +446,7 @@ async function start() {
     v.srcObject = stream;
     track = stream.getVideoTracks()[0];
     if (track.getSettings().facingMode === 'user') throw Error();
+    scannerEl.classList.remove('cam-off');
     track.onended = () => { if (id === session) { stop(); S.textContent = 'Kamera wyłączona'; } };
     await v.play();
     if (id !== session) return;
@@ -291,7 +455,7 @@ async function start() {
     if (caps.focusMode?.includes('continuous')) await setCamera({ focusMode: 'continuous' });
     if (id !== session) return;
     await zoom(1);
-    if (id === session && !job) S.textContent = 'Dotknij, aby skanować';
+    if (id === session && !job) S.textContent = defaultStatus();
   } catch {
     if (id === session) { stop(); S.textContent = 'Włącz dostęp do kamery'; }
   }
@@ -316,14 +480,21 @@ function changeMode(m) {
   pause();
   abort();
   mode = m;
+  scannerEl.classList.remove('mode-single', 'mode-multi', 'mode-ean');
+  scannerEl.classList.add('mode-' + m);
   $('#single').classList.toggle('on', m === 'single');
   $('#multi').classList.toggle('on', m === 'multi');
-  $('#live').disabled = m === 'multi';
+  $('#ean').classList.toggle('on', m === 'ean');
+  $('#live').disabled = m !== 'single';
   C.replaceChildren();
   last = prev = null;
+  S.textContent = defaultStatus();
+  if (m === 'ean' && !barcodeDetector) {
+    say('Przeglądarka bez auto-skanu EAN · dotknij spustu, by wpisać kod');
+  }
 }
 
-for (const m of ['single', 'multi']) $('#' + m).onclick = () => changeMode(m);
+for (const m of ['single', 'multi', 'ean']) $('#' + m).onclick = () => changeMode(m);
 
 function crop() {
   const w = v.videoWidth, h = v.videoHeight;
@@ -354,7 +525,7 @@ const ready = () => track && v.readyState >= 2 && v.videoWidth && !tab && !D.ope
 
 $('#live').onclick = () => {
   if (auto) { pause(); abort(); return; }
-  if (!ready() || job) return;
+  if (!ready() || job || mode !== 'single') return;
   auto = true;
   last = prev = null;
   $('#live').classList.add('on');
@@ -362,7 +533,12 @@ $('#live').onclick = () => {
 };
 
 setInterval(() => {
-  if (!auto || !ready() || job || performance.now() < next) return;
+  if (!ready() || job) return;
+  if (mode === 'ean') {
+    if (barcodeDetector) detectBarcodeOnce(false);
+    return;
+  }
+  if (!auto || performance.now() < next) return;
   const a = sample();
   stable = mad(a, prev) < 6 ? stable + 1 : 0;
   prev = a;
@@ -391,7 +567,7 @@ function resetFrame() {
   frameURL = null;
   F.replaceChildren();
   F.hidden = $('#again').hidden = true;
-  $('#scanner').classList.remove('frozen');
+  scannerEl.classList.remove('frozen');
   $('#tools').hidden = false;
   C.replaceChildren();
   if (!track) start();
@@ -402,7 +578,7 @@ $('#again').onclick = resetFrame;
 function freeze(blob) {
   stop();
   F.hidden = $('#again').hidden = false;
-  $('#scanner').classList.add('frozen');
+  scannerEl.classList.add('frozen');
   $('#tools').hidden = true;
   const p = el(F, 'div'), img = el(p, 'img');
   img.onload = fit;
@@ -425,31 +601,38 @@ window.addEventListener('resize', fit);
 
 async function scan(src, motion = null, queued = null) {
   if (job) return;
-  const id = ++epoch, ctrl = job = new AbortController(), multi = mode === 'multi';
+  if (mode === 'ean' && !queued) {
+    await detectBarcodeOnce(true);
+    return;
+  }
+  const id = ++epoch, ctrl = job = new AbortController(), multi = (queued?.mode || mode) === 'multi';
   next = performance.now() + 1750;
   C.replaceChildren();
-  S.textContent = multi ? 'Skanuję stół · anuluj ×' : 'Analizuję · anuluj ×';
+  startScanTimer(multi ? 'Stół…' : 'Analizuję…');
   let entry = queued;
   try {
-    if (!entry) entry = { id: uid(), mode, blob: await compress(src, multi) };
+    if (!entry) entry = { id: uid(), mode: multi ? 'multi' : 'single', blob: await compress(src, multi) };
     if (epoch !== id) return;
     if (multi) freeze(entry.blob);
     if (!navigator.onLine) throw Error('Brak połączenia');
-    const d = await api((multi ? 'scan-multi' : 'scan') + '?uid=' + entry.id, 'POST', entry.blob, ctrl, multi ? 35000 : 30000);
+    const d = await api((multi ? 'scan-multi' : 'scan') + '?uid=' + entry.id, 'POST', entry.blob, ctrl, multi ? 42000 : 30000);
     if (epoch !== id) return;
     if (queued) await queue('delete', entry.id);
     if (epoch !== id) return;
     last = motion;
+    stopScanTimer();
     if (!d.items.length) { S.textContent = 'Brak rozpoznanych przedmiotów'; return; }
     if (motion && (!ready() || mad(sample(), motion) > 19)) { S.textContent = 'Zapisano w Historii'; return; }
     current = d;
     draw();
     announce(d);
-    S.textContent = 'Gotowe · dotknij karty';
+    const elapsed = ((performance.now() - scanStart) / 1000).toFixed(1).replace('.', ',');
+    S.textContent = `Gotowe (${elapsed} s) · dotknij karty`;
     if (!multi && d.pending) {
-      S.textContent = 'Sprawdzam eBay.de…';
+      startScanTimer('eBay.de…');
       const z = await api('market/' + d.id, 'POST', undefined, ctrl, 15000);
       if (epoch === id) {
+        stopScanTimer();
         current = z;
         draw();
         S.textContent = z.warning || 'LIVE eBay.de';
@@ -457,6 +640,7 @@ async function scan(src, motion = null, queued = null) {
     }
   } catch (e) {
     if (id !== epoch) return;
+    stopScanTimer();
     pause();
     S.textContent = 'Spróbuj ponownie';
     if (entry && !queued && /Brak połączenia|Przekroczono czas/.test(e.message) && !ctrl.signal.aborted) {
@@ -464,12 +648,20 @@ async function scan(src, motion = null, queued = null) {
       say('Zapisano w kolejce offline (Historia)');
     } else say(e.message);
   } finally {
-    if (epoch === id) job = null;
+    if (epoch === id) { stopScanTimer(); job = null; }
   }
 }
 
-v.onclick = $('#shot').onclick = run(() => ready() ? scan(v) : start());
-$('#gallery').onclick = () => { pause(); abort(); choose(b => scan(b)); };
+v.onclick = $('#shot').onclick = run(() => {
+  if (mode === 'ean') return barcodeDetector && ready() ? detectBarcodeOnce(true) : openManualEan();
+  return ready() ? scan(v) : start();
+});
+$('#gallery').onclick = () => {
+  pause();
+  abort();
+  if (mode === 'ean') changeMode('single');
+  choose(b => scan(b));
+};
 $('#last').onclick = run(async () => {
   const d = current || (await api('history'))[0];
   if (d) detail(d, 0);
@@ -478,7 +670,11 @@ $('#last').onclick = run(async () => {
 
 function announce(d) {
   const a = d.items[0];
-  if (d.wishlist_hit) navigator.vibrate?.([120, 60, 120]);
+  if (d.wishlist_hit) {
+    navigator.vibrate?.([120, 60, 120]);
+  } else if (d.items.some(x => label(x) === 'Perełki')) {
+    navigator.vibrate?.([70, 40, 70]);
+  }
   if (cfg.audio && window.speechSynthesis) {
     const x = new SpeechSynthesisUtterance(
       `${a.name}. ${label(a)}. Maksymalnie ${money(limit(a))}. ` +
@@ -496,7 +692,11 @@ const low = a => a.deep_check?.revised_est_low_eur ?? a.est_low_eur;
 const high = a => Math.max(low(a), a.deep_check?.revised_est_high_eur ?? a.est_high_eur);
 const limit = a => risk(a) ? 0 : Math.min(low(a), a.deep_check?.revised_max_buy_eur ?? a.max_buy_eur);
 const range = a => money(low(a)) + ' – ' + money(high(a));
-const target = a => Math.max(0, Math.min(limit(a), cfg.threshold === 'EUR' ? net(low(a)) - cfg.minimum : net(low(a)) / (1 + cfg.minimum / 100)));
+const target = (a, mult = 1) => {
+  const base = low(a) * mult;
+  const maxLim = limit(a) * mult;
+  return Math.max(0, Math.min(maxLim, cfg.threshold === 'EUR' ? net(base) - cfg.minimum : net(base) / (1 + cfg.minimum / 100)));
+};
 const label = a => risk(a) ? 'Podróbki' : a.verdict === 'ODPAD' ? 'Odpad' : limit(a) > 0 && target(a) >= limit(a) ? 'Perełki' : 'Średniaki';
 const color = a => ({ 'Perełki': '#82d9ae', 'Średniaki': '#e2ba72', 'Odpad': '#7d8582', 'Podróbki': '#e07b70' })[label(a)];
 
@@ -529,7 +729,11 @@ function draw() {
     const foot = el(p, 'div', '', 'card-foot');
     btn(foot, 'Kupiłem', () => edit({}, d, i), 'btn-primary btn-sm');
     btn(foot, 'Legit Check', () => deepMenu(d, i), 'deep btn-sm');
-    const eb = el(foot, 'a', 'eBay Sold', 'btn-ghost btn-sm'); eb.href = 'https://www.ebay.de/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw=' + encodeURIComponent(Object.values(a.links || {}).at(-1)?.query || a.ebay_query || a.name); eb.target = '_blank'; eb.rel = 'noopener noreferrer'; eb.onclick = e => e.stopPropagation();
+    const eb = el(foot, 'a', 'eBay Sold', 'btn-ghost btn-sm');
+    eb.href = 'https://www.ebay.de/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw=' + encodeURIComponent(queryFor(a));
+    eb.target = '_blank';
+    eb.rel = 'noopener noreferrer';
+    eb.onclick = e => e.stopPropagation();
   });
   select(0, false);
 }
@@ -616,14 +820,14 @@ function deepMenu(d, i) {
   btn(stack, 'Zrób zbliżenie detalu (metka / sygnatura)', () => {
     const rv = rev;
     choose(async file => {
-      const b = await compress(file, true);
+      const b = await compress(file, true, true);
       if (rv === rev && D.open) await external(d, i, true, b);
     }, true);
   }, 'deep btn-full');
   btn(stack, 'Dodaj zbliżenie z galerii', () => {
     const rv = rev;
     choose(async file => {
-      const b = await compress(file, true);
+      const b = await compress(file, true, true);
       if (rv === rev && D.open) await external(d, i, true, b);
     }, false);
   }, 'btn-ghost btn-full');
@@ -647,7 +851,7 @@ function copy(p, text) {
   }, 'btn-ghost btn-sm');
 }
 
-/* Detail Bottom Sheet */
+/* Detail Bottom Sheet (Deduplicated links + Untested Risk Toggle) */
 function detail(d, i) {
   pause();
   abort();
@@ -698,31 +902,60 @@ function detail(d, i) {
   }, 'btn-ghost');
   btn(A, 'Głęboka analiza / Legit Check', () => deepMenu(d, i), 'deep btn-full');
 
-  const qTop = encodeURIComponent(Object.values(a.links || {}).at(-1)?.query || a.ebay_query || a.name);
-  const ql = row(A); ql.style.marginTop = '10px';
-  for (const [lbl, u] of [
-    ['eBay Sold', 'https://www.ebay.de/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw=' + qTop],
-    ['eBay aktywne', 'https://www.ebay.de/sch/i.html?_nkw=' + qTop],
-    ['OLX', 'https://www.olx.pl/oferty/q-' + encodeURIComponent(a.name.replace(/\s+/g, '-')) + '/']
-  ]) { const lk = el(ql, 'a', lbl, 'link-chip'); lk.href = u; lk.target = '_blank'; lk.rel = 'noopener noreferrer'; }
+  /* Single consolidated external links bar right at the top */
+  const qTop = encodeURIComponent(queryFor(a));
+  const ql = row(A);
+  ql.style.marginTop = '10px';
+  function addLink(lbl, u) {
+    const lk = el(ql, 'a', lbl, 'link-chip');
+    lk.href = u;
+    lk.target = '_blank';
+    lk.rel = 'noopener noreferrer';
+  }
+  const linkEntries = Object.entries(a.links || {});
+  const labelsMap = { body: 'Korpus', lens: 'Obiektyw', kit: 'Zestaw', watch: 'Zegarek', ebay: '' };
+  if (linkEntries.length > 1) {
+    for (const [k, item] of linkEntries) {
+      const suffix = labelsMap[k] ? ' · ' + labelsMap[k] : '';
+      addLink('eBay Sold' + suffix, 'https://www.ebay.de/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw=' + encodeURIComponent(item.query));
+    }
+  } else {
+    addLink('eBay Sold', 'https://www.ebay.de/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw=' + qTop);
+  }
+  addLink('eBay aktywne', 'https://www.ebay.de/sch/i.html?_nkw=' + qTop);
+  addLink('OLX', 'https://www.olx.pl/oferty/q-' + encodeURIComponent(a.name.replace(/\s+/g, '-')) + '/');
+  addLink('Allegro Lokalnie', 'https://allegrolokalnie.pl/oferty/q/' + qTop);
 
-  /* Live Profit Calculator */
+  /* Live Profit Calculator with Untested / Damaged (-40%) Toggle */
   const calc = tile(A);
   calc.style.marginTop = '12px';
   el(calc, 'span', 'KALKULATOR PRZY STOISKU', 'meta');
   const price = field(calc, `Cena sprzedawcy (${cfg.currency})`, '', 'number');
+  const riskWrap = el(calc, 'div', '', 'risk-pill');
+  const untested = field(riskWrap, 'Niesprawdzony / uszkodzony (−40%)', false, 'checkbox');
   const out = el(calc, 'strong', '', 'hero-val');
   out.style.fontSize = '19px';
-  el(calc, 'small', `Dolna wycena − ${cfg.commission}% − ${money(cfg.costs)} kosztów`);
-  price.oninput = () => {
+  const hint = el(calc, 'small', '');
+
+  function recalc() {
+    const mult = untested.checked ? 0.6 : 1;
+    const baseLow = low(a) * mult;
+    const t = Math.floor(target(a, mult) * factor(cfg.currency) * 100) / 100 / factor(cfg.currency);
+    hint.textContent = `${untested.checked ? 'Baza −40%: ' : 'Baza: '}${money(baseLow)} − ${cfg.commission}% − ${money(cfg.costs)} · Bezpieczny limit: ${money(t)}`;
+    if (!price.value || +price.value < 0) {
+      out.textContent = '';
+      return;
+    }
     const b = +price.value / factor(cfg.currency);
-    const p = net(low(a)) - b;
-    const t = Math.floor(target(a) * factor(cfg.currency) * 100) / 100 / factor(cfg.currency);
+    const p = net(baseLow) - b;
     const go = t > 0 && b <= t && !risk(a) && a.verdict !== 'ODPAD';
     const haggle = !go && t > 0 && p > 0 && !risk(a) && a.verdict !== 'ODPAD';
     out.style.color = go ? 'var(--good)' : haggle ? 'var(--mid)' : 'var(--bad)';
-    out.textContent = !price.value || b < 0 ? '' : `${go ? 'BIERZ' : haggle ? 'TARGUJ DO ' + money(t) : 'ODPUŚĆ'} · ${money(p)} · ROI ${roi(p, b)}`;
-  };
+    out.textContent = `${go ? 'BIERZ' : haggle ? 'TARGUJ DO ' + money(t) : 'ODPUŚĆ'} · ${money(p)} · ROI ${roi(p, b)}`;
+  }
+  price.oninput = recalc;
+  untested.onchange = recalc;
+  recalc();
 
   /* Deep Check Result */
   if (x) {
@@ -783,7 +1016,7 @@ function detail(d, i) {
     el(marketCard, 'strong', 'Mediana ' + money(m.median), 'hero-val');
     el(marketCard, 'p', `${m.kept} z ${m.n} sprzedaży · ${money(m.low)} – ${money(m.high)} · ${stamp(m.ts)}`);
   }
-  if (diag.serp) btn(marketCard, 'Sprawdź sprzedane na eBay.de', () => market(d, i), 'btn-ghost btn-sm');
+  if (diag.serp) btn(marketCard, 'Pobierz medianę z eBay.de', () => market(d, i), 'btn-ghost btn-sm');
 
   const pair = y => y.map(money).join(' – ');
   if (a.total_working_eur?.[1]) el(marketCard, 'p', `Sprawny: ${pair(a.total_working_eur)} · uszkodzony: ${pair(a.total_defect_eur)}`);
@@ -801,23 +1034,6 @@ function detail(d, i) {
     const ac = tile(A);
     args.forEach(t => el(ac, 'p', '• ' + t));
   }
-
-  /* External Search Links */
-  el(A, 'h3', 'Szybkie wyszukiwanie');
-  const l = row(A);
-  const q = encodeURIComponent(a.ebay_query || a.name);
-  function link(t, url) {
-    const b = el(l, 'a', t, 'link-chip');
-    b.href = url;
-    b.target = '_blank';
-    b.rel = 'noopener noreferrer';
-  }
-  for (const [k, item] of Object.entries(a.links || {})) {
-    link('eBay Sold · ' + k, 'https://www.ebay.de/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw=' + encodeURIComponent(item.query));
-  }
-  link('eBay aktywne', 'https://www.ebay.de/sch/i.html?_nkw=' + q);
-  link('OLX', 'https://www.olx.pl/oferty/q-' + encodeURIComponent(a.name.replace(/\s+/g, '-')) + '/');
-  link('Allegro Lokalnie', 'https://allegrolokalnie.pl/oferty/q/' + q);
 
   /* Ad Generator */
   if (!risk(a)) {
@@ -1201,7 +1417,7 @@ function stockUI() {
   }
 }
 
-/* Export & Settings */
+/* Export & Settings (System diagnostics kept hidden) */
 async function exportData(k, format) {
   let items = k === 'history' ? await allHistory() : await api('inventory');
   let text = JSON.stringify(items, null, 2);
@@ -1283,28 +1499,6 @@ function settingsUI() {
     say('Historia wyczyszczona');
   });
 
-  el(P, 'h3', 'System');
-  const gSys = tile(P);
-  const diagBox = el(gSys, 'div');
-  btn(gSys, 'Sprawdź połączenie API', async () => {
-    diag = await api('diagnostics');
-    diagBox.replaceChildren();
-    diagBox.style.marginTop = '12px';
-    const rows = [
-      ['Serwer', diag.ok ? 'Online' : 'Błąd'],
-      ['Model główny', diag.model || '—'],
-      ['Model Legit Check', diag.deep || '—'],
-      ['eBay.de (SerpApi)', diag.serp ? 'Aktywne' : 'Brak klucza'],
-      ['Historia / Magazyn', `${diag.history} / ${diag.inventory}`],
-      ['Cache cen / Kadry', `${diag.prices} / ${diag.scan_images}`]
-    ];
-    for (const [k, val] of rows) {
-      const r = el(diagBox, 'div', '', 'diag-row');
-      el(r, 'span', k);
-      el(r, 'span', String(val));
-    }
-  }, 'btn-ghost btn-full');
-
   el(P, 'div', 'Wyceny AI oraz oceny autentyczności mają charakter poglądowy.', 'footnote');
 }
 
@@ -1332,13 +1526,13 @@ async function navigate(n) {
   resetFrame();
   tabs.forEach((b, j) => b.classList.toggle('on', n === j));
   P.hidden = !n;
-  $('#scanner').hidden = !!n;
+  scannerEl.hidden = !!n;
   P.replaceChildren();
   P.scrollTop = 0;
 
   if (!n) {
     if (!loaded) {
-      load().then(() => { if (id === view && !job) changeMode(cfg.mode); })
+      load().then(() => { if (id === view && !job && mode !== 'ean') changeMode(cfg.mode); })
         .catch(() => say('Tryb offline · zdjęcia trafią do kolejki'));
     }
     return;
@@ -1377,6 +1571,7 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('pagehide', () => { stop(); abort(); });
 window.addEventListener('online', () => {
   say('Połączenie przywrócone');
+  warmupServer();
   if (!loaded) run(load)();
 });
 
@@ -1391,6 +1586,7 @@ if ('serviceWorker' in navigator) {
     .catch(() => {});
 }
 
+warmupServer();
 changeMode('single');
 const resume = performance.getEntriesByType('navigation')[0]?.type === 'reload' ? Number(local('tab')) : 0;
 navigate([0, 1, 2, 3].includes(resume) ? resume : 0);

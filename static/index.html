@@ -14,8 +14,15 @@
 </head>
 <body>
   <main>
-    <section id="scanner">
+    <section id="scanner" class="mode-single">
       <video muted playsinline autoplay></video>
+      <div id="reticle" aria-hidden="true">
+        <span class="c tl"></span>
+        <span class="c tr"></span>
+        <span class="c bl"></span>
+        <span class="c br"></span>
+        <span class="scan-line"></span>
+      </div>
       <div id="frame" hidden></div>
 
       <header class="cam-bar">
@@ -59,6 +66,7 @@
           <div class="seg-mode">
             <button id="single">Pojedynczy</button>
             <button id="multi">Cały stół</button>
+            <button id="ean">Kod EAN</button>
           </div>
         </div>
 
