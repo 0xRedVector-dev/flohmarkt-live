@@ -258,7 +258,7 @@ async function compress(source, multi, highRes = false) {
       img.src = url = URL.createObjectURL(source);
       await img.decode();
     }
-    const rect = source === v ? crop() : [0, 0, img.naturalWidth, img.naturalHeight];
+    const rect = source === v ? crop(!multi && !highRes) : [0, 0, img.naturalWidth, img.naturalHeight];
     const maxDim = highRes ? 1280 : (multi ? 1152 : 896);
     const quality = highRes ? .82 : (multi ? .75 : .72);
     const scale = Math.min(1, maxDim / Math.max(rect[2], rect[3]));
@@ -496,11 +496,16 @@ function changeMode(m) {
 
 for (const m of ['single', 'multi', 'ean']) $('#' + m).onclick = () => changeMode(m);
 
-function crop() {
+function crop(focused = false) {
   const w = v.videoWidth, h = v.videoHeight;
   const k = Math.max(v.clientWidth / w, v.clientHeight / h) * digital;
   const cw = v.clientWidth / k, ch = v.clientHeight / k;
-  return [(w - cw) / 2, (h - ch) / 2, cw, ch];
+  const vx = (w - cw) / 2, vy = (h - ch) / 2;
+  if (!focused) return [vx, vy, cw, ch];
+  const fw = cw * 0.75, fh = ch * 0.75;
+  const fx = Math.max(0, Math.min(w - fw, vx + (cw - fw) / 2));
+  const fy = Math.max(0, Math.min(h - fh, vy + (ch - fh) * 0.42));
+  return [fx, fy, fw, fh];
 }
 
 const tiny = document.createElement('canvas');
@@ -688,9 +693,13 @@ function announce(d) {
 
 /* Pricing & Verdicts */
 const risk = a => a.verdict === 'UWAGA_PODROBKA' || a.deep_check?.authenticity_status === 'WYSOKIE_RYZYKO_PODROBKI';
-const low = a => a.deep_check?.revised_est_low_eur ?? a.est_low_eur;
-const high = a => Math.max(low(a), a.deep_check?.revised_est_high_eur ?? a.est_high_eur);
-const limit = a => risk(a) ? 0 : Math.min(low(a), a.deep_check?.revised_max_buy_eur ?? a.max_buy_eur);
+const low = a => a.market?.low ?? a.deep_check?.revised_est_low_eur ?? a.est_low_eur;
+const high = a => Math.max(low(a), a.market?.high ?? a.deep_check?.revised_est_high_eur ?? a.est_high_eur);
+const limit = a => {
+  if (risk(a)) return 0;
+  if (a.market?.low) return Math.min(low(a), Math.round(a.market.low * 0.45 * 100) / 100);
+  return Math.min(low(a), a.deep_check?.revised_max_buy_eur ?? a.max_buy_eur);
+};
 const range = a => money(low(a)) + ' – ' + money(high(a));
 const target = (a, mult = 1) => {
   const base = low(a) * mult;
@@ -883,7 +892,7 @@ function detail(d, i) {
 
   const priceCard = tile(A);
   priceCard.style.marginTop = '12px';
-  el(priceCard, 'span', 'SZACOWANA WARTOŚĆ', 'meta');
+  el(priceCard, 'span', m ? `LIVE eBay.de  |  MEDIANA ${money(m.median)}` : 'SZACOWANA WARTOŚĆ (EST. AI)', 'meta');
   el(priceCard, 'strong', range(a), 'hero-val');
   const sub = el(priceCard, 'div', '', 'scan-sub');
   const dot = el(sub, 'span', '', 'dot');
@@ -925,6 +934,31 @@ function detail(d, i) {
   addLink('eBay aktywne', 'https://www.ebay.de/sch/i.html?_nkw=' + qTop);
   addLink('OLX', 'https://www.olx.pl/oferty/q-' + encodeURIComponent(a.name.replace(/\s+/g, '-')) + '/');
   addLink('Allegro Lokalnie', 'https://allegrolokalnie.pl/oferty/q/' + qTop);
+
+  /* Manual Model Correction (no new AI scan needed) */
+  const fixBox = el(A, 'details', '', 'tile');
+  fixBox.style.marginTop = '12px';
+  const fixSum = el(fixBox, 'summary');
+  fixSum.innerHTML = '<span>Popraw model / frazę wyszukiwania</span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>';
+  const fixBody = el(fixBox, 'div', '', 'acc-body');
+  const fixInp = field(fixBody, 'Dokładna nazwa lub symbol modelu', a.name || '', 'text');
+  fixInp.placeholder = 'np. Fujifilm FinePix A610';
+  const fixRow = row(fixBody);
+  btn(fixRow, 'Zapisz i odśwież linki', async () => {
+    const val = fixInp.value.trim();
+    if (!val) return say('Wpisz nazwę modelu');
+    const z = await modify(d, i, { name: val, ebay_query: val });
+    detail(z, i);
+    say('Zaktualizowano model i linki');
+  }, 'btn-primary btn-sm');
+  if (diag.serp) {
+    btn(fixRow, 'Zapisz + eBay LIVE', async () => {
+      const val = fixInp.value.trim();
+      if (!val) return say('Wpisz nazwę modelu');
+      const z = await modify(d, i, { name: val, ebay_query: val });
+      await market(z, i);
+    }, 'btn-ghost btn-sm');
+  }
 
   /* Live Profit Calculator with Untested / Damaged (-40%) Toggle */
   const calc = tile(A);

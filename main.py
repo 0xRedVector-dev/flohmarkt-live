@@ -1,5 +1,6 @@
 import asyncio, os, sqlite3, time, io, base64, logging, uuid, json, collections
 from pathlib import Path
+from urllib.parse import urlencode
 from contextlib import contextmanager, asynccontextmanager, closing
 import httpx
 from dotenv import load_dotenv
@@ -48,6 +49,8 @@ class Change(Base):
     note: str | None = None
     starred: bool | None = None
     checked: list[int] | None = Field(None, max_length=6)
+    name: str | None = Field(None, min_length=1, max_length=200)
+    ebay_query: str | None = Field(None, max_length=180)
 
 class Purchase(Base):
     history_id: int | None = None
@@ -221,7 +224,22 @@ def image(sid: int):
 
 @app.patch('/api/history/{sid}')
 def change(sid: int, x: Change, item_index: int = 0):
-    return patch(sid, item_index, x.model_dump(exclude_none=True))
+    fields = x.model_dump(exclude_none=True)
+    if 'name' in fields or 'ebay_query' in fields:
+        q = (fields.get('ebay_query') or fields.get('name') or '').strip()[:180]
+        if 'name' in fields:
+            fields['title'] = fields['name']
+        if q:
+            fields['ebay_query'] = q
+            fields['links'] = {
+                'ebay': dict(
+                    query=q,
+                    url='https://www.ebay.de/sch/i.html?' + urlencode({'_nkw': q, 'LH_Sold': 1, 'LH_Complete': 1}),
+                )
+            }
+            fields['market'] = None
+            fields['source'] = 'EST. AI'
+    return patch(sid, item_index, fields)
 
 @app.delete('/api/history/{sid}')
 def delete(sid: int):
