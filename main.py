@@ -95,7 +95,9 @@ async def scan(req:Request):
     await asyncio.to_thread(validate,raw)
     try: result=await guarded(req,asyncio.wait_for(vision(raw),7.65))
     except (asyncio.TimeoutError,httpx.TimeoutException): raise HTTPException(504,'Vision nie zdążyło odpowiedzieć.')
-    except httpx.HTTPError: raise HTTPException(502,'Błąd połączenia lub konfiguracji Vision.')
+    except httpx.HTTPError as e:
+        print("VISION_HTTP_ERROR:", getattr(getattr(e, "response", None), "text", repr(e)), flush=True)
+        raise HTTPException(502,'Błąd połączenia lub konfiguracji Vision.')
     except (ValueError,KeyError,IndexError,TypeError,RecursionError): raise HTTPException(502,'Vision zwróciło błędny format. Spróbuj ponownie.')
     out=result.model_dump()
     if result.category=='NONE': return out
