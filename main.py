@@ -30,7 +30,7 @@ async def lifespan(app):
     sql('CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, payload TEXT)')
     sql('CREATE TABLE IF NOT EXISTS prices(q TEXT PRIMARY KEY, expires INTEGER, payload TEXT)')
     app.state.slots=asyncio.Semaphore(3)
-    async with httpx.AsyncClient(timeout=7.5) as client:
+    async with httpx.AsyncClient(timeout=25.0) as client:
         app.state.client=client
         yield
 app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
@@ -93,7 +93,7 @@ async def scan(req:Request):
         if len(raw)+len(block)>3000000: raise HTTPException(413,'Zbyt duży plik')
         raw.extend(block)
     await asyncio.to_thread(validate,raw)
-    try: result=await guarded(req,asyncio.wait_for(vision(raw),7.65))
+    try: result=await guarded(req,asyncio.wait_for(vision(raw),26.0))
     except (asyncio.TimeoutError,httpx.TimeoutException): raise HTTPException(504,'Vision nie zdążyło odpowiedzieć.')
     except httpx.HTTPError as e:
         print("VISION_HTTP_ERROR:", getattr(getattr(e, "response", None), "text", repr(e)), flush=True)

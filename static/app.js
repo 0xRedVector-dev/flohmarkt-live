@@ -11,14 +11,14 @@ const range=a=>a[0]+'–'+money(a[1]);
 const stamp=t=>new Date(t*1000).toLocaleString('pl-PL');
 function node(parent,tag,text,action){const el=document.createElement(tag);el.textContent=text;if(action)el.onclick=action;parent.append(el);return el}
 async function api(path,options={},controller=new AbortController()){
- const timer=setTimeout(()=>controller.abort(),8000);
+ const timer=setTimeout(()=>controller.abort(),30000);
  try{
   const token=$('#token').value.trim();
   const r=await fetch('/api/'+path,{...options,signal:controller.signal,headers:{'X-Scanner':'1',...(token?{Authorization:'Bearer '+token}:{}),...options.headers}});
   const obj=await r.json().catch(()=>null);
   if(!r.ok||!obj){const e=new Error(typeof obj?.detail==='string'?obj.detail:'Błąd serwera '+r.status);e.code=r.status;throw e}
   return obj;
- }catch(e){if(e.name==='AbortError')throw new Error('Limit 8 s. Spróbuj ponownie.');if(e instanceof TypeError)throw new Error('Brak połączenia z serwerem.');throw e}
+ }catch(e){if(e.name==='AbortError')throw new Error('Limit 30 s. Spróbuj ponownie.');if(e instanceof TypeError)throw new Error('Brak połączenia z serwerem.');throw e}
  finally{clearTimeout(timer)}
 }
 function cancel(){seq++;req?.abort();req=null;busy=false}
