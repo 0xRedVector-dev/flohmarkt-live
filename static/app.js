@@ -1175,16 +1175,17 @@ async function historyUI() {
   input.oninput = () => { query = input.value; renderHistory(); };
 
   const f = el(P, 'div');
-  function refresh() {
-    f.replaceChildren();
-    filters(f, ['Wszystkie', 'Perełki', 'Średniaki', 'Odpad', 'Podróbki', 'Cały stół', 'Legit Check', 'Zapisane'], hf, t => {
-      hf = t;
-      local('history', t);
-      refresh();
-      renderHistory();
-    });
-  }
-  refresh();
+  const hChoices = ['Wszystkie', 'Perełki', 'Średniaki', 'Odpad', 'Podróbki', 'Cały stół', 'Legit Check', 'Zapisane'];
+  const chipsRow = el(f, 'div', '', 'chips');
+  const chipBtns = hChoices.map((labelTxt, idx) => btn(chipsRow, labelTxt, () => {
+    hf = labelTxt;
+    local('history', labelTxt);
+    chipBtns.forEach((b, j) => b.classList.toggle('on', j === idx));
+    chipBtns[idx].scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+    renderHistory();
+  }, hf === labelTxt ? 'on' : ''));
+  const activeChip = chipBtns[hChoices.indexOf(hf)];
+  if (activeChip) requestAnimationFrame(() => activeChip.scrollIntoView({ inline: 'center', block: 'nearest' }));
 
   el(P, 'div').id = 'results';
   renderHistory();
