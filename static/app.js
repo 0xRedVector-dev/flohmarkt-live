@@ -1,176 +1,98 @@
-'use strict';
-const $=s=>document.querySelector(s), v=$('#camera'),sheet=$('#sheet'),article=$('article'),card=$('#card'),torch=$('#torch'),live=$('#live');
-const statusText=s=>$('#status').textContent=s;
-const waiting='Szukam aparatu / zegarka…';
-let track,caps={},lamp=false,auto=false,digital=1,seq=0,session=0,req=null,busy=false,last=null,prev=null,latest=null,next=0,settle=0,stable=0,view=0,changing=false;
-const tiny=document.createElement('canvas'),full=document.createElement('canvas');
-tiny.width=48;tiny.height=48;
-const ctx=tiny.getContext('2d',{willReadFrequently:true});
-const money=n=>n.toLocaleString('pl-PL',{maximumFractionDigits:2})+' €';
-const range=a=>a[0]+'–'+money(a[1]);
-const stamp=t=>new Date(t*1000).toLocaleString('pl-PL');
-function node(parent,tag,text,action){const el=document.createElement(tag);el.textContent=text;if(action)el.onclick=action;parent.append(el);return el}
-async function api(path,options={},controller=new AbortController()){
- const timer=setTimeout(()=>controller.abort(),30000);
- try{
-  const token=$('#token').value.trim();
-  const r=await fetch('/api/'+path,{...options,signal:controller.signal,headers:{'X-Scanner':'1',...(token?{Authorization:'Bearer '+token}:{}),...options.headers}});
-  const obj=await r.json().catch(()=>null);
-  if(!r.ok||!obj){const e=new Error(typeof obj?.detail==='string'?obj.detail:'Błąd serwera '+r.status);e.code=r.status;throw e}
-  return obj;
- }catch(e){if(e.name==='AbortError')throw new Error('Limit 30 s. Spróbuj ponownie.');if(e instanceof TypeError)throw new Error('Brak połączenia z serwerem.');throw e}
- finally{clearTimeout(timer)}
-}
-function cancel(){seq++;req?.abort();req=null;busy=false}
-function reset(){cancel();last=prev=null;stable=0;settle=performance.now()+280;next=0;card.hidden=true;latest=null}
-function mode(active){auto=active;live.textContent=auto?'Ⅱ LIVE':'▶ LIVE';live.classList.toggle('hot',auto);if(!auto)cancel();statusText(auto?waiting:'Pauza · dotknij, aby skanować')}
-function off(message='Aparat wyłączony'){
- session++;reset();auto=false;changing=false;track=null;v.srcObject?.getTracks().forEach(t=>t.stop());v.srcObject=null;digital=1;v.style.transform='none';lamp=false;torch.hidden=true;torch.classList.remove('on');$('footer').hidden=true;$('#intro').hidden=false;$('#start').disabled=false;statusText(message);
-}
-async function configure(item){
- const t=track;if(!t)return false;
- try{await t.applyConstraints({advanced:[item]});return track===t}catch{return false}
-}
-async function zoom(z){
- if(!track||changing)return;
- const t=track;changing=true;reset();
- let factor=1;
- try{
-  if(caps.zoom){
-   const {min=1,max=1,step=.01}=caps.zoom;
-   const target=Math.min(max,Math.max(min,min+Math.round((z-min)/(step||.01))*(step||.01)));
-   await configure({zoom:target});factor=t.getSettings().zoom||1;
-  }
-  if(t!==track)return;
-  digital=Math.max(1,z/factor);v.style.transform=`scale(${digital})`;
-  document.querySelectorAll('[data-z]').forEach(b=>b.classList.toggle('on',+b.dataset.z===z));
- }finally{if(t===track){changing=false;settle=performance.now()+300}}
-}
-$('#zoom').onclick=e=>{if(e.target.dataset.z)zoom(+e.target.dataset.z)};
-torch.onclick=async()=>{
- if(!track)return;torch.disabled=true;
- const target=!lamp;
- if(await configure({torch:target})){lamp=track.getSettings().torch??target;torch.classList.toggle('on',lamp);reset()}
- else statusText('Latarka niedostępna');torch.disabled=false;
-};
-$('#start').onclick=async()=>{
- if(!isSecureContext||!navigator.mediaDevices?.getUserMedia){statusText('Aparat wymaga zaufanego HTTPS lub localhost.');return}
- const id=++session;$('#start').disabled=true;statusText('Uruchamiam aparat…');
- try{
-  const stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:60,max:60}}});
-  if(session!==id){stream.getTracks().forEach(t=>t.stop());return}
-  v.srcObject=stream;track=stream.getVideoTracks()[0];
-  if(track.getSettings().facingMode==='user')throw new Error('Nie wykryto tylnej kamery.');
-  track.onended=()=>{if(id===session)off('Utracono dostęp do kamery.')};
-  await v.play();if(id!==session)return;
-  caps=track.getCapabilities?.()||{};
-  if(caps.focusMode?.includes('continuous'))await configure({focusMode:'continuous'});
-  if(id!==session)return;
-  await zoom(1);if(id!==session)return;
-  torch.hidden=!caps.torch;$('#intro').hidden=true;$('footer').hidden=false;mode(false);
- }catch(e){if(id===session)off(({NotAllowedError:'Zezwól na dostęp do aparatu.',NotFoundError:'Nie znaleziono kamery.',NotReadableError:'Kamera jest zajęta.',OverconstrainedError:'Brak zgodnej kamery.'})[e.name]||e.message)}
-};
-$('#stop').onclick=()=>off();live.onclick=()=>{mode(!auto);if(auto){last=null;next=0}};
-document.addEventListener('visibilitychange',()=>{if(document.hidden)off('Dotknij, by wrócić do aparatu.')});
-window.addEventListener('pagehide',()=>off());
-window.addEventListener('resize',()=>{if(track)reset()});
-function crop(){
- const w=v.videoWidth,h=v.videoHeight,scale=Math.max(v.clientWidth/w,v.clientHeight/h)*digital;
- const cw=v.clientWidth/scale,ch=v.clientHeight/scale;
- return [(w-cw)/2,(h-ch)/2,cw,ch];
-}
-function sample(){
- ctx.drawImage(v,...crop(),0,0,48,48);
- const pix=ctx.getImageData(0,0,48,48).data,a=new Uint8Array(2304);
- for(let i=0;i<a.length;i++)a[i]=(pix[4*i]+2*pix[4*i+1]+pix[4*i+2])>>2;
- return a;
-}
-function mad(a,b){if(!b)return 255;let sum=0;for(let i=0;i<a.length;i++)sum+=Math.abs(a[i]-b[i]);return sum/a.length}
-function jpeg(){
- const c=crop(),scale=Math.min(1,1280/Math.max(c[2],c[3]));
- full.width=Math.round(c[2]*scale);full.height=Math.round(c[3]*scale);
- const g=full.getContext('2d');g.imageSmoothingQuality='high';g.drawImage(v,...c,0,0,full.width,full.height);
- return new Promise((resolve,reject)=>full.toBlob(b=>b?resolve(b):reject(new Error('Błąd JPEG')),'image/jpeg',.85));
-}
-function summary(parent,o){
- parent.replaceChildren();node(parent,'small',`${o.source} · ${o.confidence}% · ${o.category}`);
- node(parent,'div',o.title);node(parent,'strong',o.market?'Mediana '+money(o.market.median):range(o.total_working_eur));
- node(parent,'small',`${o.verdict.replaceAll('_',' ')} · Limit AI ${money(o.max_buy_eur)} ›`);
-}
-function display(o){latest=o;summary(card,o);card.hidden=false;statusText(o.pending?'Sprawdzam sprzedaże…':auto?'Dotknij wyniku po szczegóły':'Pauza')}
-async function scan(frame,force){
- cancel();const id=seq;busy=true;next=performance.now()+1750;statusText('Rozpoznaję…');card.hidden=true;
- try{
-  const body=await jpeg();if(id!==seq)return;
-  req=new AbortController();const result=await api('scan',{method:'POST',body,headers:{'Content-Type':'image/jpeg'}},req);
-  if(id!==seq)return;
-  if(!force&&mad(sample(),frame)>19){statusText(waiting);return}
-  last=frame;
-  if(result.category==='NONE'){latest=null;card.hidden=true;statusText(auto?waiting:'Poza zakresem resell ? dotknij ekranu');return}
-  display(result);
-  if(result.pending){
-   req=new AbortController();
-   try{const enriched=await api('market/'+result.id,{method:'POST'},req);if(id===seq)display(enriched)}
-   catch{if(id===seq)statusText('Brak danych eBay · EST. AI')}
-  }
- }catch(e){if(id!==seq)return;
-  if(e.code===401){off(e.message);return}
-  if([429,503].includes(e.code))mode(false);
-  next=performance.now()+5000;statusText(e.message);
- }finally{if(id===seq){busy=false;req=null}}
-}
-function ready(){return track&&v.readyState>=2&&v.videoWidth&&!sheet.open&&!changing&&!document.hidden&&!$('footer').hidden}
-setInterval(()=>{
- if(!auto||!ready()||performance.now()<settle)return;
- try{
-  const a=sample(),motion=mad(a,prev);prev=a;
-  stable=motion<6?stable+1:0;
-  if(last&&mad(a,last)>18&&!card.hidden){card.hidden=true;if(busy)cancel();statusText(waiting)}
-  if(busy||performance.now()<next)return;
-  if(stable<2){if(motion>12)statusText('Przytrzymaj telefon…');return}
-  if(mad(a,last)<11){if(latest&&card.hidden)display({...latest,pending:false});else if(!latest)statusText(waiting);return}
-  scan(a,false);
- }catch{statusText('Nie można odczytać obrazu.')}
-},240);
-v.onclick=e=>{
- if(!ready())return;const f=$('#focus');f.style.left=(e.clientX-32)+'px';f.style.top=(e.clientY-32)+'px';
- f.animate([{transform:'scale(1.6)',opacity:1},{transform:'scale(1)',opacity:1},{opacity:0}],{duration:520});
- try{scan(sample(),true)}catch{statusText('Kadr niedostępny.')}
-};
-function openSheet(title,back=false){
- view++;cancel();$('#heading').textContent=title;$('#back').hidden=!back;article.replaceChildren();if(!sheet.open)sheet.showModal();article.scrollTop=0;
-}
-function details(o,back=false){
- openSheet(o.source,back);const line=(s,t='p')=>node(article,t,s);
- line(o.title,'h2');line(`${stamp(o.ts)} · Pewność AI ${o.confidence}%`,'small');
- if(o.market){let m=o.market;line('Mediana '+money(m.median),'strong');line(`${m.query} · ${m.kept} z ${m.n} sprzedaży po obcięciu · ${range([m.low,m.high])} · pobrano ${stamp(m.ts)}`);line('Ceny widoczne bez dostawy. Stan i zgodność wariantu wymagają sprawdzenia.','small')}
- line('EST. AI · '+o.verdict.replaceAll('_',' '),'h3');
- line(`Sprawny: ${range(o.total_working_eur)} · Uszkodzony: ${range(o.total_defect_eur)}`);
- line('Limit zakupu AI: '+money(o.max_buy_eur),'strong');
- if(o.category==='WATCH'){
-  const w=o.watch;line([w.brand,w.model_ref,w.movement].filter(Boolean).join(' · '));line('Ryzyko podróbki: '+w.fake_risk+' · '+(w.fake_note||'Zdjęcie nie potwierdza autentyczności.'));
- }else for(const p of [o.body,o.lens])if(p.name)line(`${p.name} ${p.specs||''} · sprawny ${range(p.working_eur)} · uszkodzony ${range(p.defect_eur)}`);
- line(o.inspection_tip,'h3');
- for(const [key,item] of Object.entries(o.links)){
-  const a=line('Verkauft ↗ '+({body:'Korpus',lens:'Obiektyw',kit:'Zestaw',watch:'Zegarek'})[key]+' · '+item.query,'a');a.href=item.url;a.target='_blank';a.rel='noopener noreferrer';
- }
-}
-card.onclick=()=>{if(latest)details(latest)};
-async function historyList(){
- openSheet('Historia');const id=view;
- const del=node(article,'button','Usuń historię i cache',async()=>{
-  if(del.dataset.ask!=='yes'){del.dataset.ask='yes';del.textContent='Potwierdź trwałe usunięcie';return}
-  try{await api('history',{method:'DELETE'});reset();if(id===view)historyList()}catch(e){if(id===view)del.textContent=e.message}
- });
- async function page(before){
-  const loading=node(article,'p','Wczytuję…');
-  try{const list=await api('history?before='+before);if(view!==id)return;loading.remove();
-   if(!list.length)node(article,'p',before?'Koniec historii':'Brak skanów.');
-   for(const o of list){const b=node(article,'button','',()=>details(o,true));summary(b,o);node(b,'small',stamp(o.ts))}
-   if(list.length===30){const more=node(article,'button','Pokaż starsze',()=>{more.remove();page(list.at(-1).id)})}
-  }catch(e){loading.textContent=e.message}
- }
- await page(0);
-}
-$('#historyBtn').onclick=historyList;$('#back').onclick=historyList;$('#close').onclick=()=>sheet.close();sheet.onclose=()=>{view++;prev=null;stable=0;if(track)statusText(auto?waiting:'Dotknij ekranu, aby skanowa?')};
-if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>statusText('Tryb offline niedostępny'));
+"use strict";
+const $=s=>document.querySelector(s),all=s=>Array.from(document.querySelectorAll(s)),v=$('video'),P=$('#page'),A=$('article'),D=$('#sheet'),F=$('#frame'),C=$('#cards'),S=$('#status'),tabs=all('nav button');
+try{for(const k of Object.keys(localStorage))if(/^(app[_-]?token|token|(?:floh|scanner).*token)$/i.test(k))localStorage.removeItem(k)}catch{}
+function local(k,x){try{if(x!==undefined)localStorage.setItem('fl2'+k,x);return localStorage.getItem('fl2'+k)}catch{return null}}
+let cfg={currency:'EUR',rate:4.3,threshold:'ROI',minimum:100,commission:12,costs:3,budget:0,mode:'single',audio:false,full:false,wishlist:[]},diag={},loaded=false,tab=0,mode='single',hist=[],inv=[],current=null,view=0,job=null,epoch=0,timer,rev=0;
+const uid=()=>crypto.randomUUID(),stamp=t=>new Date(t*1000).toLocaleString('pl-PL'),day=t=>{const d=t==null?new Date():new Date(t*1000);return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-')},num=n=>Number(n).toLocaleString('pl-PL',{maximumFractionDigits:2}),factor=c=>c==='PLN'?cfg.rate:1,money=n=>num(n*factor(cfg.currency))+' '+cfg.currency,roi=(p,b)=>b>0?num(100*p/b)+'%':'—',net=n=>n*(1-cfg.commission/100)-cfg.costs;
+function say(t){clearTimeout(timer);const x=D.open?$('#sheet aside'):$('#toast');x.textContent=t;timer=setTimeout(()=>x.textContent='',4200)}
+function run(f){return async e=>{try{await f(e)}catch(err){if(err.name!=='AbortError')say(err.message||'Błąd operacji')}}}
+function el(p,tag,t='',cls=''){const x=document.createElement(tag);x.className=cls;x.textContent=t;p.append(x);return x}
+function btn(p,t,f,cls=''){const b=el(p,'button',t,cls);b.type='button';b.onclick=run(async e=>{if(b.disabled)return;b.disabled=true;try{await f(e)}finally{b.disabled=false}});return b}
+const row=p=>el(p,'div','','row wrap'),tile=p=>el(p,'div','','tile');
+function field(p,title,value='',type='text',choices=null){const l=el(p,'label',title),x=el(l,choices?'select':type==='textarea'?'textarea':'input');if(choices)choices.forEach(c=>el(x,'option',c));else if(type!=='textarea')x.type=type;if(type==='checkbox')x.checked=!!value;else x.value=value??'';if(type==='number'){x.min=0;x.step='any';x.inputMode='decimal'}if(type==='textarea')x.maxLength=600;return x}
+function ask(p,t,f){let until=0;const b=btn(p,t,async()=>{if(Date.now()<until)return f();until=Date.now()+4500;b.textContent='Potwierdź: '+t;setTimeout(()=>b.textContent=t,4600)},'danger')}
+async function api(path,method='GET',data,ctrl=new AbortController(),ms=30000){const jpg=data instanceof Blob;let timed=false;const id=setTimeout(()=>{timed=true;ctrl.abort()},ms);try{const r=await fetch('/api/'+path,{method,signal:ctrl.signal,headers:data?{'Content-Type':jpg?'image/jpeg':'application/json'}:{},body:jpg?data:JSON.stringify(data)});const d=await r.json().catch(()=>null);if(!r.ok||!d)throw Error(typeof d?.detail==='string'?d.detail:'Sprawdź dane lub serwer · '+r.status);return d}catch(e){if(timed)throw Error('Przekroczono czas '+ms/1000+' s');if(e instanceof TypeError)throw Error('Brak połączenia z serwerem');throw e}finally{clearTimeout(id)}}
+function abort(){epoch++;job?.abort();job=null;S.textContent='Dotknij, aby skanować'}
+S.onclick=()=>{if(job){pause();abort()}};
+function sheet(t){rev++;$('#handle b').textContent=t;$('#sheet aside').textContent='';A.replaceChildren();if(!D.open)D.showModal();A.scrollTop=0}
+$('#close').onclick=()=>D.close();D.onclose=()=>{rev++;abort();prev=null;stable=0};let startY;$('#handle').onpointerdown=e=>{startY=e.clientY;if(e.target.tagName!=='BUTTON')$('#handle').setPointerCapture(e.pointerId)};$('#handle').onpointerup=e=>{if(e.clientY-startY>65)D.close()};$('#photo button').onclick=()=>$('#photo').close();
+function choose(f,camera=false){const i=document.createElement('input');i.type='file';i.accept='image/*';if(camera)i.capture='environment';i.onchange=run(()=>i.files[0]&&f(i.files[0]));i.click()}
+function download(blob,name){const a=document.createElement('a');a.download=name;a.href=URL.createObjectURL(blob);a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)}
+async function compress(source,multi){let img=source,url;try{if(source!==v){img=new Image();img.src=url=URL.createObjectURL(source);await img.decode()}const rect=source===v?crop():[0,0,img.naturalWidth,img.naturalHeight],scale=Math.min(1,(multi?1280:1024)/Math.max(rect[2],rect[3])),c=document.createElement('canvas');c.width=Math.round(rect[2]*scale);c.height=Math.round(rect[3]*scale);c.getContext('2d').drawImage(img,...rect,0,0,c.width,c.height);return await new Promise((ok,no)=>c.toBlob(b=>b?ok(b):no(Error('Błąd JPEG')),'image/jpeg',multi?.78:.75))}finally{if(url)URL.revokeObjectURL(url)}}
+let track,caps={},digital=1,session=0,auto=false,prev,last,stable=0,next=0,changing=false,frameURL;
+function pause(){auto=false;$('#live').classList.remove('on')}
+function stop(){pause();session++;v.srcObject?.getTracks().forEach(t=>t.stop());v.srcObject=null;track=null;digital=1;v.style.transform='';$('#torch').hidden=true;$('#torch').classList.remove('on');changing=false;prev=last=null;stable=0}
+async function setCamera(opts){const t=track;if(!t)return false;try{await t.applyConstraints({advanced:[opts]});return t===track}catch{return false}}
+async function zoom(z){if(!track||changing||job)return;const t=track;changing=true;try{if(caps.zoom){const {min,max,step}=caps.zoom,s=step||.01;await setCamera({zoom:Math.max(min,Math.min(max,min+Math.round((z-min)/s)*s))})}if(t!==track)return;digital=Math.max(1,z/(t.getSettings().zoom||1));v.style.transform=`scale(${digital})`;prev=last=null;stable=0;next=performance.now()+300;all('#zoom button').slice(0,3).forEach((x,i)=>x.classList.toggle('on',i+1===z))}finally{if(t===track)changing=false}}
+async function start(){if(tab||!F.hidden||document.hidden)return;stop();const id=session;S.textContent='Uruchamiam kamerę…';try{const stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:1080}}});if(id!==session){stream.getTracks().forEach(t=>t.stop());return}v.srcObject=stream;track=stream.getVideoTracks()[0];if(track.getSettings().facingMode==='user')throw Error();track.onended=()=>{if(id===session){stop();S.textContent='Uruchom ponownie ⏻'}};await v.play();if(id!==session)return;caps=track.getCapabilities?.()||{};$('#torch').hidden=!caps.torch;if(caps.focusMode?.includes('continuous'))await setCamera({focusMode:'continuous'});if(id!==session)return;await zoom(1);if(id===session&&!job)S.textContent='Dotknij, aby skanować'}catch{if(id===session){stop();S.textContent='Sprawdź HTTPS i dostęp do tylnej kamery · ⏻'}}}
+$('#power').onclick=()=>{abort();if(!F.hidden)return resetFrame();if(track){stop();S.textContent='Wyłączona · ⏻'}else start()};$('#torch').onclick=async()=>{const b=$('#torch'),on=!b.classList.contains('on');if(await setCamera({torch:on}))b.classList.toggle('on',track.getSettings().torch??on);else say('Latarka niedostępna')};all('#zoom button').slice(0,3).forEach((b,i)=>b.onclick=()=>zoom(i+1));
+function changeMode(m){pause();abort();mode=m;$('#single').classList.toggle('on',m==='single');$('#multi').classList.toggle('on',m==='multi');$('#live').disabled=m==='multi';C.replaceChildren();last=prev=null}
+for(const m of ['single','multi'])$('#'+m).onclick=()=>changeMode(m);
+function crop(){const w=v.videoWidth,h=v.videoHeight,k=Math.max(v.clientWidth/w,v.clientHeight/h)*digital,cw=v.clientWidth/k,ch=v.clientHeight/k;return [(w-cw)/2,(h-ch)/2,cw,ch]}
+const tiny=document.createElement('canvas');tiny.width=tiny.height=48;const ctx=tiny.getContext('2d',{willReadFrequently:true});
+function sample(){ctx.drawImage(v,...crop(),0,0,48,48);const pix=ctx.getImageData(0,0,48,48).data,a=new Uint8Array(2304);for(let i=0;i<a.length;i++)a[i]=(pix[4*i]+2*pix[4*i+1]+pix[4*i+2])>>2;return a}
+function mad(a,b){if(!b)return 255;let n=0;for(let i=0;i<a.length;i++)n+=Math.abs(a[i]-b[i]);return n/a.length}
+const ready=()=>track&&v.readyState>=2&&v.videoWidth&&!tab&&!D.open&&!changing&&!document.hidden&&F.hidden;
+$('#live').onclick=()=>{if(auto){pause();abort();return}if(!ready()||job)return;auto=true;last=prev=null;$('#live').classList.add('on');S.textContent='LIVE · przytrzymaj'};
+setInterval(()=>{if(!auto||!ready()||job||performance.now()<next)return;const a=sample();stable=mad(a,prev)<6?stable+1:0;prev=a;if(last&&mad(a,last)>18)C.replaceChildren();if(stable>=2&&mad(a,last)>=11)run(()=>scan(v,a))()},240);
+function queue(action,key){return new Promise((ok,no)=>{const r=indexedDB.open('floh-v2',1);r.onupgradeneeded=()=>r.result.createObjectStore('photos',{keyPath:'id'});r.onerror=()=>no(Error('Brak dostępu do kolejki'));r.onsuccess=()=>{const db=r.result,tx=db.transaction('photos','readwrite'),s=tx.objectStore('photos'),q=action==='getAll'?s.getAll():s[action](key);tx.oncomplete=()=>{db.close();ok(q.result)};tx.onabort=()=>no(Error('Nie zapisano zdjęcia. Sprawdź wolne miejsce.'))}})}
+function resetFrame(){abort();if(frameURL)URL.revokeObjectURL(frameURL);frameURL=null;F.replaceChildren();F.hidden=$('#again').hidden=true;$('#scanner').classList.remove('frozen');$('#tools').hidden=false;C.replaceChildren();if(!track)start()}
+$('#again').onclick=resetFrame;
+function freeze(blob){stop();F.hidden=$('#again').hidden=false;$('#scanner').classList.add('frozen');$('#tools').hidden=true;const p=el(F,'div'),img=el(p,'img');img.onload=fit;img.src=frameURL=URL.createObjectURL(blob)}
+function fit(){const img=$('#frame img');if(!img?.naturalWidth)return;const a=img.naturalWidth,b=img.naturalHeight,k=Math.min(F.clientWidth/a,F.clientHeight/b);Object.assign(img.parentNode.style,{width:a*k+'px',height:b*k+'px',top:(F.clientHeight-b*k)/2+'px',left:(F.clientWidth-a*k)/2+'px'})}
+window.addEventListener('resize',fit);
+async function scan(src,motion=null,queued=null){if(job)return;const id=++epoch,ctrl=job=new AbortController(),multi=mode==='multi';next=performance.now()+1750;C.replaceChildren();S.textContent='Analizuję · anuluj ×';let entry=queued;
+try{if(!entry)entry={id:uid(),mode,blob:await compress(src,multi)};if(epoch!==id)return;if(multi)freeze(entry.blob);if(!navigator.onLine)throw Error('Brak połączenia');const d=await api((multi?'scan-multi':'scan')+'?uid='+entry.id,'POST',entry.blob,ctrl);if(epoch!==id)return;if(queued)await queue('delete',entry.id);if(epoch!==id)return;last=motion;if(!d.items.length){S.textContent='Brak trafień';return}if(motion&&(!ready()||mad(sample(),motion)>19)){S.textContent='Wynik w historii';return}current=d;draw();announce(d);S.textContent='Wynik · dotknij karty';if(!multi&&d.pending){S.textContent='eBay · anuluj ×';const z=await api('market/'+d.id,'POST',undefined,ctrl,15000);if(epoch===id){current=z;draw();S.textContent=z.warning||'Wynik'}}}
+catch(e){if(id!==epoch)return;pause();S.textContent='Spróbuj ponownie';if(entry&&!queued&&/Brak połączenia|Przekroczono czas/.test(e.message)&&!ctrl.signal.aborted){await queue('put',entry);say('Zdjęcie w kolejce · Historia')}else say(e.message)}finally{if(epoch===id)job=null}}
+v.onclick=$('#shot').onclick=run(()=>ready()?scan(v):start());$('#gallery').onclick=()=>{pause();abort();choose(b=>scan(b))};$('#last').onclick=run(async()=>{const d=current||(await api('history'))[0];if(d)detail(d,0);else say('Brak skanów')});
+function announce(d){const a=d.items[0];if(d.wishlist_hit)navigator.vibrate?.([120,60,120]);if(cfg.audio&&window.speechSynthesis){const x=new SpeechSynthesisUtterance(`${a.name}. ${label(a)}. Maksymalnie ${money(limit(a))}. `+(cfg.full?`${range(a)}. ${a.reason} ${a.inspection_tip}`:''));x.lang='pl-PL';speechSynthesis.cancel();speechSynthesis.speak(x)}}
+const risk=a=>a.verdict==='UWAGA_PODROBKA'||a.deep_check?.authenticity_status==='WYSOKIE_RYZYKO_PODROBKI',low=a=>a.deep_check?.revised_est_low_eur??a.est_low_eur,high=a=>Math.max(low(a),a.deep_check?.revised_est_high_eur??a.est_high_eur),limit=a=>risk(a)?0:Math.min(low(a),a.deep_check?.revised_max_buy_eur??a.max_buy_eur),range=a=>money(low(a))+' – '+money(high(a)),target=a=>Math.max(0,Math.min(limit(a),cfg.threshold==='EUR'?net(low(a))-cfg.minimum:net(low(a))/(1+cfg.minimum/100))),label=a=>risk(a)?'Ryzyko podróbki':a.verdict==='ODPAD'?'Odpad':limit(a)>0&&target(a)>=limit(a)?'Perełki':'Średniaki',color=a=>({'Perełki':'#34e89e','Średniaki':'#ffbe45','Odpad':'#a5b4c7','Ryzyko podróbki':'#ff7555'})[label(a)];
+function select(i,scroll=true){[...C.children].forEach((x,j)=>x.classList.toggle('selected',i===j));all('.box').forEach(x=>x.classList.toggle('selected',+x.dataset.i===i));if(scroll)C.children[i]?.scrollIntoView({block:'nearest',inline:'center'})}
+function draw(){C.replaceChildren();all('.box').forEach(x=>x.remove());const d=current;if(!d)return;d.items.forEach((a,i)=>{if(!F.hidden&&a.bbox){const [x,y,w,h]=a.bbox,b=btn(F.firstChild,'',()=>select(i),'box');el(b,'span','#'+(i+1));b.dataset.i=i;Object.assign(b.style,{left:x*100+'%',top:y*100+'%',width:w*100+'%',height:h*100+'%',color:color(a)})}const p=tile(C);p.onclick=()=>select(i,false);summary(p,d,i);const r=row(p);btn(r,'Kupiłem!',()=>edit({},d,i),'primary');btn(r,'Legit Check',()=>deepMenu(d,i),'deep');if(diag.serp)btn(r,'eBay Sold',()=>market(d,i))});select(0,false)}
+C.onscroll=()=>{if(C.firstChild)select(Math.round(C.scrollLeft/(C.firstChild.offsetWidth+6)),false)};
+function summary(p,d,i){const a=d.items[i],b=btn(p,'',()=>{if(p.parentNode===C)select(i,false);detail(d,i)},'text');if(d.thumb&&p.parentNode!==C)el(b,'img','','thumb').src=d.thumb;el(b,'small',`${d.kind==='multi'?`#${i+1}/${d.items.length} · `:''}${a.deep_check?'LEGIT CHECK':a.source||'EST. AI'} · ${a.confidence}% · ${a.category}`);el(b,'b',(a.wishlist_hit?'★ WISHLIST · ':'')+a.name);el(b,'strong',range(a));el(b,'div',`${label(a)} · limit ${money(limit(a))}`).style.color=color(a);if(p.parentNode!==C)el(b,'small',stamp(d.ts)+' '+(a.note||''));else el(b,'small',a.reason||a.inspection_tip)}
+
+function update(d){if(current?.id===d.id){current=d;draw()}const j=hist.findIndex(x=>x.id===d.id);if(j>=0)hist[j]=d;if(tab===1)renderHistory()}
+async function modify(d,i,data){const z=await api('history/'+d.id+'?item_index='+i,'PATCH',data);Object.assign(d,z);update(z);return z}
+async function external(d,i,deep,blob){pause();abort();sheet(deep?'Głęboka analiza':'eBay.de Sold');const id=epoch,ctrl=job=new AbortController();el(A,'p',deep?'Analizuję zdjęcia · do 65 s':'Sprawdzam sprzedaże · do 15 s');btn(A,'Anuluj',()=>D.close());try{const z=await api((deep?'deep-check?scan_id='+d.id+'&':'market/'+d.id+'?')+'item_index='+i,'POST',blob,ctrl,deep?65000:15000);if(epoch!==id)return;update(z);detail(z,i);if(z.warning)say(z.warning)}catch(e){if(epoch===id){detail(d,i);say(e.message)}}finally{if(epoch===id)job=null}}
+const market=(d,i)=>external(d,i,false);
+function deepMenu(d,i){pause();abort();sheet('Głęboka analiza / Legit Check');el(A,'p',d.items[i].name+' · Mocniejszy model AI · analiza może kosztować. Nowy wynik zastąpi poprzedni i wyzeruje checklistę.');btn(A,'Analizuj obecne zdjęcie',()=>external(d,i,true),'deep');for(const cam of [true,false])btn(A,cam?'Zrób zbliżenie detalu':'Dodaj zbliżenie z galerii',()=>{const v=rev;choose(async file=>{const b=await compress(file,true);if(v===rev&&D.open)await external(d,i,true,b)},cam)});btn(A,'Wróć',()=>detail(d,i))}
+function copy(p,text){const t=el(p,'pre',text);btn(p,'Kopiuj',async()=>{try{await navigator.clipboard.writeText(t.textContent);say('Skopiowano')}catch{const r=document.createRange();r.selectNodeContents(t);getSelection().removeAllRanges();getSelection().addRange(r);say('Zaznaczono tekst · wybierz Kopiuj')}})}
+function detail(d,i){pause();abort();sheet('Szczegóły · '+stamp(d.ts));const a=d.items[i],x=a.deep_check,m=a.market,version=rev;
+if(d.kind==='multi'){const r=el(A,'div','','scroll');d.items.forEach((h,j)=>btn(r,'#'+(j+1)+' '+h.name,()=>detail(d,j),i===j?'on':''))}
+if(d.thumb){const img=el(A,'img','','thumb');img.src=d.thumb;img.onclick=()=>{const f=$('#photo img');f.onerror=()=>{f.onerror=null;f.src=d.thumb};f.src='/api/scans/'+d.id+'/image';$('#photo').showModal()}}
+el(A,'h2',a.name);el(A,'small',`${a.category} · ${a.confidence}% · ${x?'LEGIT CHECK · ':''}${a.source||'EST. AI'}`);el(A,'strong',range(a));el(A,'b',`${label(a)} · maks. ${money(limit(a))}`).style.color=color(a);el(A,'p',({SZYBKA:'Zejdzie szybko',SREDNIA:'Średnio',NISZOWA:'Niszowe · wymaga czasu'}[a.liquidity]||'Brak danych')+' · '+(a.best_platform||'—'));el(A,'p',[a.reason,a.inspection_tip].filter(Boolean).join(' '));
+const action=row(A);btn(action,'Kupiłem!',()=>edit({},d,i),'primary');const star=btn(action,a.starred?'★ Obserwuję':'☆ Wrócę tu',async()=>{const z=await modify(d,i,{starred:!d.items[i].starred});star.textContent=z.items[i].starred?'★ Obserwuję':'☆ Wrócę tu'});btn(A,'Głęboka analiza / Legit Check',()=>deepMenu(d,i),'deep');el(A,'small','Mocniejszy model AI · weryfikacja i detale');
+const calc=tile(A);el(calc,'b','Czy się opłaca?');const price=field(calc,'Cena sprzedawcy · '+cfg.currency,'','number'),out=el(calc,'strong');el(calc,'small',`Dolna wycena − ${cfg.commission}% − ${money(cfg.costs)} kosztów. Próg: ${cfg.minimum} ${cfg.threshold}`);price.oninput=()=>{const b=+price.value/factor(cfg.currency),p=net(low(a))-b,t=Math.floor(target(a)*factor(cfg.currency)*100)/100/factor(cfg.currency),go=t>0&&b<=t&&!risk(a)&&a.verdict!=='ODPAD',haggle=!go&&t>0&&p>0&&!risk(a)&&a.verdict!=='ODPAD';out.style.color=go?'#34e89e':haggle?'#ffbe45':'#ff7555';out.textContent=!price.value||b<0?'':`${go?'BIERZ':haggle?'TARGUJ DO '+money(t):'ODPUŚĆ'} · ${money(p)} · ROI ${roi(p,b)}`};
+const note=field(A,'Notatka · zapisz przed zmianą widoku',a.note||'','textarea');const r=row(A);btn(r,'Zapisz notatkę',async()=>{await modify(d,i,{note:note.value});say('Zapisano')});const Rec=window.SpeechRecognition||window.webkitSpeechRecognition;if(Rec)btn(r,'Dyktuj',()=>{const rec=new Rec();rec.lang='pl-PL';rec.onresult=e=>note.value=(note.value+' '+e.results[0][0].transcript).trim().slice(0,600);rec.onerror=()=>say('Dyktowanie niedostępne');rec.start()});action.firstChild.onclick=()=>edit({},d,i,note.value);
+if(x){const p=tile(A);el(p,'h3','Legit Check · '+(x.rarity_level||'Brak oceny'));el(p,'b',x.authenticity_status.replaceAll('_',' ')+' · '+x.authenticity_score+'%');el(p,'small','Ocena wizualna, nie certyfikat oryginalności.');el(p,'h3',x.exact_model_guess);el(p,'p',x.summary);el(p,'strong',range(a)+' · limit '+money(limit(a)));el(p,'h3','Sprawdź na miejscu');const checks=x.on_site_checklist.map((t,j)=>field(p,t,(a.checked||[]).includes(j),'checkbox'));for(const c of checks)c.onchange=run(async()=>{checks.forEach(b=>b.disabled=true);try{await modify(d,i,{checked:checks.flatMap((b,j)=>b.checked?[j]:[])})}catch(e){c.checked=!c.checked;throw e}finally{checks.forEach(b=>b.disabled=false)}});el(p,'h3','Na co uważać');x.red_flags.forEach(t=>el(p,'p','• '+t));el(p,'p',x.missing_photo_request);el(p,'h3','Na części czy całość?');el(p,'p',x.part_out_advice);for(const [lang,t] of [['PL',x.negotiation_script_pl],['DE',x.negotiation_script_de]])if(t){el(p,'b','Negocjacje '+lang);copy(p,t)}}
+el(A,'h3','Porównanie cen');el(A,'p','EST. AI · '+money(a.est_low_eur)+' – '+money(a.est_high_eur));if(m){el(A,'strong','Mediana '+money(m.median));el(A,'p',`${m.kept} z ${m.n} sprzedaży · ${money(m.low)} – ${money(m.high)} · ${stamp(m.ts)}`);el(A,'small','Bez dostawy. Sprawdź stan i wariant. Mediana nie zmienia automatycznie limitu.')}
+if(diag.serp)btn(A,'Sprawdź sprzedane na eBay.de',()=>market(d,i));
+const pair=y=>y.map(money).join(' – ');if(a.total_working_eur?.[1])el(A,'p',`Sprawny: ${pair(a.total_working_eur)} · uszkodzony: ${pair(a.total_defect_eur)}`);for(const t of [a.body,a.lens])if(t?.name)el(A,'p',`${t.name} ${t.specs||''} · sprawny ${pair(t.working_eur)} · uszkodzony ${pair(t.defect_eur)}`);if(a.category.toUpperCase()==='WATCH'&&a.watch)el(A,'p',[a.watch.brand,a.watch.model_ref,a.watch.movement,'Ryzyko: '+a.watch.fake_risk,a.watch.fake_note].filter(Boolean).join(' · '));if(a.parts)el(A,'p','Warte na części: '+a.parts);
+el(A,'h3','Argumenty do negocjacji');[...new Set([a.negotiation_hint,...(a.arguments||[])])].filter(Boolean).forEach(t=>el(A,'p','• '+t));
+const l=row(A),q=encodeURIComponent(a.ebay_query||a.name);function link(t,url){const b=el(l,'a',t);b.href=url;b.target='_blank';b.rel='noopener noreferrer'}for(const [k,item] of Object.entries(a.links||{}))link('eBay Sold · '+k,'https://www.ebay.de/sch/i.html?LH_Sold=1&LH_Complete=1&_nkw='+encodeURIComponent(item.query));link('eBay aktywne','https://www.ebay.de/sch/i.html?_nkw='+q);link('OLX','https://www.olx.pl/oferty/q-'+encodeURIComponent(a.name.replace(/\s+/g,'-'))+'/');link('Allegro Lokalnie','https://allegrolokalnie.pl/oferty/q/'+q);
+if(!risk(a)){el(A,'h3','Ogłoszenie · zweryfikuj przed publikacją');const rr=row(A),ad=tile(A);function show(de){ad.replaceChildren();copy(ad,de?`${(a.title_de||a.name).slice(0,80)}\n${a.condition_de||'Funktion nicht geprüft. Zustand siehe Fotos.'}\nPrivatverkauf, keine Garantie oder Rücknahme.`:`${a.name}\nNa sprzedaż ${a.name}. ${a.condition_pl||'Sprawność niepotwierdzona. Stan jak na zdjęciach.'}\n#${a.category} #${a.name.split(' ')[0]}`)}btn(rr,'OLX / Vinted PL',()=>show(false));btn(rr,'eBay.de DE',()=>show(true));show(false)}
+ask(A,'Usuń całą sesję z historii',()=>erase(d));if(inv.some(b=>b.status==='stock'&&b.name.toLowerCase()===a.name.toLowerCase()))el(A,'p','Podobna nazwa już w Magazynie.');if(version===rev)A.scrollTop=0}
+async function erase(d){await api('history/'+d.id,'DELETE');hist=hist.filter(x=>x.id!==d.id);if(d.id===current?.id){current=null;resetFrame()}D.close();if(tab===1)renderHistory()}
+async function allHistory(){let list=[],before=0;for(;;){const page=await api('history?before='+before);list.push(...page);if(page.length<30)return list;before=page.at(-1).id}}
+let hf=local('history')||'Wszystkie',sf=local('stock')||'Wszystkie',query='';
+function filters(p,choices,active,cb){const r=el(p,'div','','scroll');choices.forEach(t=>btn(r,t,()=>cb(t),active===t?'on':''))}
+function renderHistory(){const parent=$('#results');if(!parent)return;parent.replaceChildren();let offset=0;const entries=[];for(const d of hist){const indices=d.items.flatMap((a,i)=>[a.name,a.watch?.brand,a.category,a.note,a.ebay_query].join(' ').toLocaleLowerCase().includes(query.toLocaleLowerCase())&&(hf==='Wszystkie'||hf===label(a)||hf==='Multi-item'&&d.kind==='multi'||hf==='Legit Check'&&a.deep_check||hf==='Do obserwacji'&&a.starred)?[i]:[]);if(indices.length)entries.push([d,indices])}
+function more(){for(const [d,indices] of entries.slice(offset,offset+30)){const p=tile(parent);if(d.kind==='multi')el(p,'b','Cały stół · '+d.items.length+' trafień');for(const i of indices){const a=d.items[i];summary(p,d,i);const r=row(p);btn(r,'Kupiłem!',()=>edit({},d,i));btn(r,a.starred?'★':'☆ Wrócę tu',()=>modify(d,i,{starred:!a.starred}))}ask(p,'Usuń sesję',()=>erase(d))}offset+=30;if(entries.length>offset){const b=btn(parent,'Więcej',()=>{b.remove();more()})}}more();if(!entries.length)el(parent,'p','Brak pasujących wpisów.')}
+async function historyUI(){const q=tile(P);el(q,'b','Kolejka offline · ręczne wznowienie');queue('getAll').then(items=>{el(q,'small',items.length+' zdjęć na tym urządzeniu');for(const e of items){const r=row(q);btn(r,'Skanuj · '+e.mode,async()=>{await navigate(0);changeMode(e.mode);await scan(null,null,e)});ask(r,'Usuń',async()=>{await queue('delete',e.id);r.remove()})}}).catch(()=>el(q,'small','Kolejka niedostępna'));const input=field(P,'Szukaj po nazwie, marce, kategorii lub notatce',query,'search');input.oninput=()=>{query=input.value;renderHistory()};const f=el(P,'div');function refresh(){f.replaceChildren();filters(f,['Wszystkie','Perełki','Średniaki','Odpad','Ryzyko podróbki','Multi-item','Legit Check','Do obserwacji'],hf,t=>{hf=t;local('history',t);refresh();renderHistory()})}refresh();el(P,'div').id='results';renderHistory()}
+const currencies=['EUR','PLN'],eur=(n,c,r)=>c==='PLN'?n/r:n,cost=b=>eur(b.buy_price,b.buy_currency,b.buy_rate),sold=b=>b.status==='sold',value=b=>(b.est_low_eur+b.est_high_eur)/2,profit=b=>sold(b)?eur(b.sell_price-b.fees-b.shipping-b.extra,b.sell_currency,b.sell_rate)-cost(b):net(b.est_low_eur)-cost(b),sum=(arr,fn)=>arr.reduce((n,b)=>n+fn(b),0);
+function edit(b={},d=null,i=0,note,asSold=false){pause();abort();const a=d?.items[i],selling=asSold||sold(b);sheet(b.id?'Edytuj transakcję':'Kupiłem!');const inputs={},form=el(A,'form'),key=b.uid||uid();function add(k,t,val='',type='text',opts=null){const x=inputs[k]=field(form,t,b[k]??val,type,opts);x.required=['name','buy_price','buy_rate','sell_rate','ts_bought','ts_sold','sell_price'].includes(k);return x}
+add('name','Nazwa',a?.name);add('category','Kategoria',a?.category||'other');add('ts_bought','Data zakupu',day(b.ts_bought),'date').value=day(b.ts_bought);const price=add('buy_price','Cena zakupu','','number'),cur=add('buy_currency','Waluta',cfg.currency,'text',currencies),rate=add('buy_rate','Kurs zakupu PLN/EUR',cfg.rate,'number'),preview=el(form,'small');function convert(){preview.textContent=rate.value>0?num(cur.value==='EUR'?price.value*rate.value:price.value/rate.value)+(cur.value==='EUR'?' PLN':' EUR'):''}for(const x of [price,cur,rate])x.oninput=convert;convert();add('location','Targ / miejscówka',local('place')||'');add('condition','Stan','Niesprawdzony');add('notes','Notatka',note??a?.note??'','textarea');add('est_low_eur','Wycena od · EUR',a?low(a):0,'number');add('est_high_eur','Wycena do · EUR',a?high(a):0,'number');
+if(selling){el(form,'h3','Sprzedaż');add('ts_sold','Data sprzedaży',day(),'date').value=day(b.ts_sold);add('sell_price','Cena sprzedaży','','number');add('sell_currency','Waluta sprzedaży i kosztów',cfg.currency,'text',currencies);add('sell_rate','Kurs sprzedaży PLN/EUR',cfg.rate,'number');if(!sold(b)){inputs.sell_price.value='';inputs.sell_currency.value=cfg.currency;inputs.sell_rate.value=cfg.rate}add('platform','Platforma','OLX','text',['OLX','Vinted','eBay.de','Allegro Lokalnie','Inne']);if(!inputs.platform.value)inputs.platform.value='OLX';for(const [k,t] of [['fees','Prowizja'],['shipping','Wysyłka sprzedawcy'],['extra','Pozostałe koszty']])add(k,t,0,'number')}
+const save=el(form,'button','Zapisz','primary');form.onsubmit=run(async e=>{e.preventDefault();if(save.disabled)return;save.disabled=true;try{const p={uid:key,history_id:d?.id??b.history_id??null,item_index:b.item_index??i,sell_rate:cfg.rate};for(const [k,x] of Object.entries(inputs))p[k]=x.type==='number'?+x.value:x.type==='date'?new Date(x.value+'T12:00:00').getTime()/1000:x.value;await api('inventory'+(b.id?'/'+b.id:''),b.id?'PUT':'POST',p);local('place',p.location);D.close();await navigate(2);say('Zapisano w Magazynie')}finally{save.disabled=false}});if(sold(b))ask(A,'Cofnij sprzedaż',()=>edit({...b,status:'stock',ts_sold:null,sell_price:0,fees:0,shipping:0,extra:0,platform:''}))}
+async function poster(b){const c=document.createElement('canvas');c.width=1080;c.height=1200;const g=c.getContext('2d');g.fillStyle='#101923';g.fillRect(0,0,c.width,c.height);function line(t,y,size=48,col='#f8fafc'){g.fillStyle=col;g.font=`bold ${size}px system-ui`;g.fillText(t,60,y,960)}line('FLOHMARKT   /   STRZAŁ DNIA',100,48,'#34e89e');if(b.thumb){const im=new Image();im.src=b.thumb;await im.decode();const k=Math.min(950/im.width,470/im.height);g.drawImage(im,(1080-im.width*k)/2,150,im.width*k,im.height*k)}line(b.name,705,68);line('Zakup: '+money(cost(b))+' · '+day(b.ts_bought),795);line((sold(b)?'Sprzedano: ':'Szacunek od: ')+money(sold(b)?eur(b.sell_price,b.sell_currency,b.sell_rate):b.est_low_eur),880);line((sold(b)?'Zysk netto: ':'Potencjał: ')+money(profit(b)),985,62,'#34e89e');line('ROI '+roi(profit(b),cost(b)),1100,80);c.toBlob(x=>x?download(x,'strzal-'+b.id+'.png'):say('Błąd PNG'),'image/png')}
+function stockUI(){const stock=inv.filter(x=>!sold(x)),done=inv.filter(sold),paid=done.filter(b=>cost(b)>0),today=inv.filter(x=>day(x.ts_bought)===day()),spent=sum(today,cost),grid=el(P,'div','','grid');for(const [k,t] of [['Wydany kapitał',money(sum(inv,cost))],['Wartość na stanie',money(sum(stock,value))],['Zysk netto',money(sum(done,profit))],['Średnie ROI',paid.length?num(sum(paid,x=>profit(x)/cost(x))*100/paid.length)+'%':'—']]){const p=tile(grid);el(p,'small',k);el(p,'strong',t)}el(P,'small','Zamrożone: '+money(sum(stock,cost))+' · ROI portfela sprzedanych: '+roi(sum(done,profit),sum(done,cost)));const t=tile(P);el(t,'b','Koszyk dnia · '+day());el(t,'p',`${sum(hist.filter(x=>day(x.ts)===day()),x=>x.items.length)} rozpoznanych · ${today.length} zakupów · wydano ${money(spent)} · potencjał niesprzedanych ${money(sum(today.filter(x=>!sold(x)),profit))}`);if(cfg.budget)el(t,'strong','Pozostało '+money(cfg.budget-spent),spent>cfg.budget?'danger':'');if(today.length)btn(t,'Strzał dnia PNG',()=>poster([...today].sort((a,b)=>profit(b)-profit(a))[0]));const places=el(P,'details');el(places,'summary','Ranking targów · zysk ze sprzedaży');const groups=new Map();for(const b of done){const k=b.location||'Bez lokalizacji';groups.set(k,(groups.get(k)||0)+profit(b))}for(const [k,v] of [...groups].sort((a,b)=>b[1]-a[1]))el(places,'p',k+' · '+money(v));btn(P,'+ Dodaj ręcznie',()=>edit(),'primary');filters(P,['Wszystkie','Na stanie','Sprzedane'],sf,f=>{sf=f;local('stock',f);P.replaceChildren();el(P,'h1','Magazyn');stockUI()});for(const b of sf==='Wszystkie'?inv:sf==='Na stanie'?stock:done){const p=tile(P);if(b.thumb)el(p,'img','','thumb').src=b.thumb;el(p,'b',b.name);el(p,'small',`${day(b.ts_bought)} · ${b.location} · ${b.buy_price} ${b.buy_currency} · ${b.condition}`);el(p,'p',b.notes);el(p,'strong',`${sold(b)?'Zysk':'Potencjał'} ${money(profit(b))} · ROI ${roi(profit(b),cost(b))}`);if(sold(b))el(p,'p',`${b.platform} · ${day(b.ts_sold)} · ${b.sell_price} ${b.sell_currency}`);else{const n=Math.max(0,Math.floor((Date.now()/1000-b.ts_bought)/86400));el(p,'p',`${n} dni na stanie · ${money(b.est_low_eur)} – ${money(b.est_high_eur)}`).style.color=n>60?'#ff7555':n>=14?'#ffbe45':'#34e89e';btn(p,'Oznacz jako sprzedane',()=>edit(b,null,0,null,true),'primary')}const r=row(p);btn(r,'Edytuj',()=>edit(b));btn(r,'PNG',()=>poster(b));ask(r,'Usuń zakup',async()=>{await api('inventory/'+b.id,'DELETE');await navigate(2)})}}
+async function exportData(k,format){let items=k==='history'?await allHistory():await api('inventory');let text=JSON.stringify(items,null,2);if(format==='csv'){if(k==='history')items=items.flatMap(d=>d.items.map(a=>({...a,session:d.id,time:stamp(d.ts),kind:d.kind})));else items=items.map(b=>({...b,net_eur:sold(b)?profit(b):'',roi:sold(b)?roi(profit(b),cost(b)):''}));const keys=[...new Set(items.flatMap(x=>Object.keys(x)))].filter(k=>k!=='thumb');function cell(v){let s=v&&typeof v==='object'?JSON.stringify(v):String(v??'');if(typeof v==='string'&&/^\s*[=+@-]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"'}text='\ufeff'+[keys,...items.map(x=>keys.map(k=>x[k]))].map(r=>r.map(cell).join(';')).join('\r\n')}download(new Blob([text],{type:format==='csv'?'text/csv;charset=utf-8':'application/json'}),k+'-'+day()+'.'+format)}
+async function saveSettings(obj){if(!loaded)throw Error('Odśwież ustawienia po połączeniu.');cfg=await api('settings','PATCH',obj);$('#audio').textContent=cfg.audio?'Głos ✓':'Głos ×';if(!cfg.audio)window.speechSynthesis?.cancel()}
+$('#audio').hidden=!window.speechSynthesis;$('#audio').onclick=run(()=>saveSettings({...cfg,audio:!cfg.audio}));
+function settingsUI(){const p=tile(P),f={};for(const [k,t,options] of [['currency','Waluta',currencies],['rate','EUR → PLN'],['threshold','Próg perełki · ROI % lub zysk EUR',['ROI','EUR']],['minimum','Minimalny wynik'],['commission','Przewidywana prowizja %'],['costs','Dodatkowe koszty EUR'],['budget','Budżet dzienny EUR · 0 wyłącza'],['mode','Start · single = pojedynczy, multi = cały stół',['single','multi']],['audio','Głos pl-PL'],['full','Pełny odczyt']])f[k]=field(p,t,cfg[k],typeof cfg[k]==='boolean'?'checkbox':'number',options);const wish=field(p,'Lista polowań · oddziel przecinkami',cfg.wishlist.join(', '),'textarea');btn(p,'Zapisz ustawienia',async()=>{const o={wishlist:wish.value.split(',').map(s=>s.trim()).filter(Boolean)};for(const [k,x] of Object.entries(f))o[k]=x.type==='checkbox'?x.checked:x.type==='number'?+x.value:x.value;await saveSettings(o);changeMode(cfg.mode);say('Zapisano')},'primary');el(P,'h3','Dane');for(const k of ['history','inventory']){const r=row(P);for(const fmt of ['csv','json'])btn(r,(k==='history'?'Historia ':'Magazyn ')+fmt.toUpperCase(),()=>exportData(k,fmt))}ask(P,'Wyczyść ceny',async()=>{await api('cache/prices','DELETE');say('Cache wyczyszczony')});ask(P,'Wyczyść historię i zdjęcia',async()=>{await api('history','DELETE');hist=[];current=null;C.replaceChildren();say('Magazyn zachowany')});const info=el(P,'pre');btn(P,'Sprawdź połączenie API',async()=>{diag=await api('diagnostics');info.textContent='Serwer OK · konfiguracja, bez płatnych testów\n'+JSON.stringify(diag,null,2)});el(P,'p','LIVE wysyła stabilne kadry do zewnętrznego Vision. Analizy mogą kosztować. Unikaj twarzy i prywatnych danych. Kolejka offline pozostaje na tym urządzeniu. Wyceny i autentyczność wymagają weryfikacji.')}
+async function load(){const s=await api('settings');cfg=s;loaded=true;$('#audio').textContent=s.audio?'Głos ✓':'Głos ×';api('diagnostics').then(x=>diag=x).catch(()=>{})}
+async function navigate(n){const id=++view;tab=n;local('tab',n);abort();stop();resetFrame();tabs.forEach((b,j)=>b.classList.toggle('on',n===j));P.hidden=!n;$('#scanner').hidden=!!n;P.replaceChildren();P.scrollTop=0;if(!n){if(!loaded)load().then(()=>{if(id===view&&!job)changeMode(cfg.mode)}).catch(()=>say('Offline · zdjęcia możesz zapisać w kolejce'));return}el(P,'h1',['Skaner','Historia','Magazyn','Ustawienia'][n]);if(n===1)historyUI();const wait=el(P,'p','Pobieram dane…');try{if(!loaded)await load();if(id!==view)return;if(n===3){settingsUI();return}const [h,b]=await Promise.all([allHistory(),api('inventory')]);if(id!==view)return;hist=h;inv=b;if(n===1)renderHistory();else stockUI()}catch(e){if(id===view){say(e.message);btn(P,'Ponów',()=>navigate(n))}}finally{wait.remove()}}
+tabs.forEach((b,i)=>b.onclick=run(()=>navigate(i)));document.addEventListener('visibilitychange',()=>{if(document.hidden){stop();if(!D.open)abort()}else if(!tab&&F.hidden&&!D.open&&!track)start()});window.addEventListener('pagehide',()=>{stop();abort()});window.addEventListener('online',()=>{say('Połączono · kolejka jest w Historii');if(!loaded)run(load)()});
+if('serviceWorker' in navigator){const controlled=!!navigator.serviceWorker.controller;navigator.serviceWorker.addEventListener('controllerchange',()=>{if(controlled&&!job&&!D.open&&!tab)location.reload();else if(controlled)say('Nowa wersja · odśwież po zapisaniu danych')});navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'}).then(r=>r.update()).catch(()=>say('PWA offline niedostępna'))}
+changeMode('single');const resume=performance.getEntriesByType('navigation')[0]?.type==='reload'?Number(local('tab')):0;navigate([0,1,2,3].includes(resume)?resume:0);
