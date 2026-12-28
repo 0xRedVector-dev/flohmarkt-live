@@ -256,7 +256,7 @@ def store(uid,kind,hits,raw,thumb):
     with db(True) as c:
         s=prefs(c);items=[]
         for i,h in enumerate(hits):
-            a=h.model_dump();a.update(item_id=uuid.uuid4().hex,rank=i+1,links=links(h),source='EST. AI',market=None,pending=bool(kind=='single' and SERP and h.confidence>=60 and h.verdict!='UWAGA_PODROBKA'),starred=False,note='',checked=[])
+            a=h.model_dump();a.update(item_id=uuid.uuid4().hex,rank=i+1,links=links(h),source='EST. AI',market=None,pending=bool(kind=='single' and SERP and h.confidence>=35 and h.verdict!='UWAGA_PODROBKA'),starred=False,note='',checked=[])
             a['wishlist_hit']=any(w and w.casefold() in (' '.join([h.name,h.category,h.ebay_query,str(a.get('watch',{}).get('brand') or '')])).casefold() for w in s.wishlist);items.append(a)
         sid=c.execute('INSERT INTO history(ts,payload,kind,thumb,wishlist_hit,uid) VALUES (?,?,?,?,?,?)',(now(),dump(dict(items=items)),kind,thumb,int(any(x['wishlist_hit'] for x in items)),uid)).lastrowid
         c.execute('INSERT INTO scan_images VALUES (?,?)',(sid,raw));c.execute('DELETE FROM scan_images WHERE id NOT IN (SELECT id FROM scan_images ORDER BY id DESC LIMIT ?)',(KEEP,))
@@ -295,7 +295,8 @@ def cacheprice(q,p):
 @app.post('/api/market/{sid}')
 async def market(req:Request,sid:int,item_index:int=0):
     d=await asyncio.to_thread(record,sid);a=pick(d,item_index)
-    if not SERP or a['confidence']<60 or a['verdict']=='UWAGA_PODROBKA' or (a.get('deep_check') or {}).get('authenticity_status')=='WYSOKIE_RYZYKO_PODROBKI':raise HTTPException(422,'eBay wyłączone, niska pewność lub ryzyko podróbki.')
+    if not SERP:raise HTTPException(422,'Brak klucza SERPAPI_KEY na Renderze.')
+    if not a.get('links'):raise HTTPException(422,'Brak frazy do wyszukania na eBay.')
     q=list(a['links'].values())[-1]['query']
     async with app.state.locks[hash(q.casefold())%64]:
         found,p=await asyncio.to_thread(cached,q)
