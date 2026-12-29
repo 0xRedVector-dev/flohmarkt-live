@@ -1332,7 +1332,7 @@ async function poster(b) {
     g.font = `${weight} ${size}px -apple-system,system-ui,sans-serif`;
     g.fillText(t, 76, y, 928);
   }
-  line('FLOHMARKT  |  STRZAŁ DNIA', 108, 28, '#878e8b', '600');
+  line('GRAL  |  STRZAŁ DNIA', 108, 28, '#878e8b', '600');
   if (b.thumb) {
     const im = new Image();
     im.src = b.thumb;
